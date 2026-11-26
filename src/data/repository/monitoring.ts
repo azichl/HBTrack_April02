@@ -6,6 +6,7 @@ import {
 import { db, auth } from '../../../firebase';
 import { Position } from '../../../types';
 import { normalizePttId } from './pttNormalizer';
+import { isValidCoordinate } from '../../../utils/formatting';
 
 export const PositionSchema = z.object({
   id: z.string().optional(),
@@ -90,6 +91,9 @@ export async function unlinkTransmitter(rawPttId: string, birdId?: string): Prom
  */
 export async function savePositionToFirestore(rawInput: unknown): Promise<Position> {
   const parsed = PositionSchema.parse(rawInput);
+  if (!isValidCoordinate(parsed.lat, parsed.lon)) {
+    throw new Error(`Invalid coordinate rejected: (${parsed.lat}, ${parsed.lon})`);
+  }
   const posId = parsed.id || `pos-${parsed.transmitter_id}-${new Date(parsed.timestamp).getTime()}`;
   const posRef = doc(db, 'positions', posId);
 

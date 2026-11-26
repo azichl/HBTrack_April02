@@ -4,7 +4,7 @@ import {
   DocumentSnapshot, addDoc, updateDoc, Timestamp, serverTimestamp
 } from 'firebase/firestore';
 import { db } from '../firebase';
-import { safeParseTimestamp, getYearMonthKey, getCurrentYearMonthKey, classifyLocationType, isHighQualityFix, isValidCoordinate, normalizePttId, makeDeterministicFixDocId } from '../utils/formatting';
+import { safeParseTimestamp, getYearMonthKey, getCurrentYearMonthKey, classifyLocationType, isHighQualityFix, isValidCoordinate, normalizePttId, makeDeterministicFixDocId, filterPlausibleFixesByPtt, type PlausibleAnchor } from '../utils/formatting';
 import { buildFixes, lastFix, type RawFix, type Fix } from '../utils/positionsEngine';
 import { ArgosMessage, StatusHistoryRecord, Transmitter, Position } from '../types';
 import { KNOWN_CLS_RAW_LOCATION_DATES, decodeBatteryVoltage } from './argosService';
@@ -455,6 +455,29 @@ export function makeArgosDocId(platformId: string, lat: number, lon: number, tim
   return makeDeterministicFixDocId(platformId, locationType, locDateMs);
 }
 
+const loadTransmitterAnchors = async (): Promise<Map<string, PlausibleAnchor>> => {
+  const anchors = new Map<string, PlausibleAnchor>();
+  try {
+    const snap = await getDocs(collection(db, 'transmitters'));
+    snap.forEach(d => {
+      const data = d.data() as any;
+      const ptt = normalizePttId(data.platform_id || data.id || d.id);
+      const lat = Number(data.lat ?? data.latitude ?? data.last_latitude);
+      const lon = Number(data.lon ?? data.longitude ?? data.last_longitude);
+      const tsMs = safeParseTimestamp(data.lastFixAt || data.last_fix || data.live?.lastFix?.date);
+      if (ptt && isValidCoordinate(lat, lon) && !isNaN(tsMs) && tsMs > 0) {
+        const existing = anchors.get(ptt);
+        if (!existing || tsMs > existing.timeMs) {
+          anchors.set(ptt, { lat, lon, timeMs: tsMs });
+        }
+      }
+    });
+  } catch (err) {
+    console.warn('[Firestore] Could not load transmitter anchors for speed check:', err);
+  }
+  return anchors;
+};
+
 /**
  * Write Argos messages DIRECTLY to Firebase `argos_positions` collection.
  * Uses canonical deterministic IDs: argos_positions/{pttId}_{GPS|DOP}_{locationDateEpochMs}.
@@ -514,7 +537,7 @@ export const batchWriteArgosPositions = async (
 
   const { fixes } = buildFixes(rawFixes);
 
-  const items = fixes.map((fix: Fix) => {
+  const rawItems = fixes.map((fix: Fix) => {
     const locDateIso = new Date(fix.t).toISOString();
     const meta = metaMap.get(`${fix.pttId}_${fix.type}_${locDateIso}`) || {
       programId: '',
@@ -556,6 +579,20 @@ export const batchWriteArgosPositions = async (
       ingestedAt: new Date().toISOString()
     };
   });
+
+  const anchors = await loadTransmitterAnchors();
+  const { accepted: items, rejected } = filterPlausibleFixesByPtt(
+    rawItems,
+    item => item.pttId,
+    item => item.lat,
+    item => item.lon,
+    item => item.locationDateMs,
+    anchors
+  );
+  if (rejected.length > 0) {
+    console.warn(`[Firestore] Rejected ${rejected.length} implausible argos_positions fix(es) before write.`);
+  }
+  if (items.length === 0) return 0;
 
   const BATCH_LIMIT = 400;
   let totalWritten = 0;
@@ -1567,7 +1604,21 @@ export const getHistoricalPositions = async (transmitterIds: string[], startDate
 
 /** Save positions in batch, using composite key as document ID */
 export const savePositions = async (positions: Array<{ id: string; [key: string]: any }>) => {
-  const validPositions = positions.filter(pos => isValidCoordinate(pos.lat, pos.lon));
+  const coordValid = positions.filter(pos => isValidCoordinate(pos.lat, pos.lon));
+  if (coordValid.length === 0) return 0;
+
+  const anchors = await loadTransmitterAnchors();
+  const { accepted: validPositions, rejected } = filterPlausibleFixesByPtt(
+    coordValid,
+    pos => String(pos.platformId || pos.transmitter_id || ''),
+    pos => Number(pos.lat),
+    pos => Number(pos.lon),
+    pos => safeParseTimestamp(pos.locationDate || pos.timestamp),
+    anchors
+  );
+  if (rejected.length > 0) {
+    console.warn(`[Firestore] Rejected ${rejected.length} implausible positions fix(es) before write.`);
+  }
   if (validPositions.length === 0) return 0;
   
   const documents = validPositions.map(pos => ({

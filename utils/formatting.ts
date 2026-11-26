@@ -462,5 +462,123 @@ export const formatDisplayDate = (val?: string | null): string => {
   return s;
 };
 
+export const HOUBARA_MAX_SPEED_KMH = 120;
+export const HOUBARA_SUSTAINED_SPEED_KMH = 50;
+export const GPS_JITTER_TOLERANCE_KM = 15;
+
+/**
+ * Maximum plausible straight-line distance (km) a Houbara Bustard can travel
+ * over a given time interval (hours):
+ * - Up to 12h: burst speed 120 km/h + 15 km GPS/Doppler jitter tolerance
+ * - Over 12h: 1,440 km + 50 km/h sustained daily travel + 15 km tolerance
+ */
+export const maxPlausibleDistanceKm = (dtHours: number): number => {
+  const safeDt = Math.max(0.001, Math.abs(dtHours));
+  if (safeDt <= 12) {
+    return HOUBARA_MAX_SPEED_KMH * safeDt + GPS_JITTER_TOLERANCE_KM;
+  }
+  return HOUBARA_MAX_SPEED_KMH * 12 + HOUBARA_SUSTAINED_SPEED_KMH * (safeDt - 12) + GPS_JITTER_TOLERANCE_KM;
+};
+
+/**
+ * Returns true if moving between two fixes is physically/biologically plausible.
+ */
+export const isPlausibleFlightMovement = (
+  lat1: number,
+  lon1: number,
+  t1Ms: number,
+  lat2: number,
+  lon2: number,
+  t2Ms: number
+): boolean => {
+  if (!isValidCoordinate(lat1, lon1) || !isValidCoordinate(lat2, lon2)) return false;
+  if (isNaN(t1Ms) || isNaN(t2Ms)) return true;
+  const dtHours = Math.max(0.001, Math.abs(t2Ms - t1Ms) / 3600000);
+  const distKm = haversineKm(lat1, lon1, lat2, lon2);
+  return distKm <= maxPlausibleDistanceKm(dtHours);
+};
+
+export interface PlausibleAnchor {
+  lat: number;
+  lon: number;
+  timeMs: number;
+}
+
+/**
+ * Filters out biologically/physically implausible speed/distance outliers per PTT.
+ * Compares chronologically against the transmitter's existing Firestore anchor (for fixes
+ * at or after the anchor time) and against the previous accepted fix in the batch.
+ */
+export function filterPlausibleFixesByPtt<T>(
+  items: T[],
+  getPtt: (item: T) => string,
+  getLat: (item: T) => number,
+  getLon: (item: T) => number,
+  getTimeMs: (item: T) => number,
+  anchorsByPtt: Map<string, PlausibleAnchor> = new Map()
+): { accepted: T[]; rejected: Array<{ item: T; reason: string }> } {
+  const byPtt = new Map<string, T[]>();
+  const rejected: Array<{ item: T; reason: string }> = [];
+
+  for (const item of items) {
+    const ptt = normalizePttId(getPtt(item));
+    if (!ptt) {
+      rejected.push({ item, reason: 'MISSING_PTT' });
+      continue;
+    }
+    if (!byPtt.has(ptt)) byPtt.set(ptt, []);
+    byPtt.get(ptt)!.push(item);
+  }
+
+  const accepted: T[] = [];
+
+  for (const [ptt, group] of byPtt.entries()) {
+    group.sort((a, b) => getTimeMs(a) - getTimeMs(b));
+    const anchor = anchorsByPtt.get(ptt);
+    let startIdx = 0;
+
+    // Guard against an unanchored batch starting with a single-point outlier
+    if (!anchor && group.length >= 3) {
+      const f0 = group[0];
+      const f1 = group[1];
+      const f2 = group[2];
+      const p01 = isPlausibleFlightMovement(getLat(f0), getLon(f0), getTimeMs(f0), getLat(f1), getLon(f1), getTimeMs(f1));
+      const p12 = isPlausibleFlightMovement(getLat(f1), getLon(f1), getTimeMs(f1), getLat(f2), getLon(f2), getTimeMs(f2));
+      const p02 = isPlausibleFlightMovement(getLat(f0), getLon(f0), getTimeMs(f0), getLat(f2), getLon(f2), getTimeMs(f2));
+      if (!p01 && p12 && !p02) {
+        rejected.push({ item: f0, reason: 'SPEED_OUTLIER' });
+        startIdx = 1;
+      }
+    }
+
+    let lastValid: PlausibleAnchor | null = null;
+    for (let i = startIdx; i < group.length; i++) {
+      const item = group[i];
+      const lat = getLat(item);
+      const lon = getLon(item);
+      const tMs = getTimeMs(item);
+
+      if (!isValidCoordinate(lat, lon) || isNaN(tMs)) {
+        rejected.push({ item, reason: 'INVALID_COORDINATE_OR_TIME' });
+        continue;
+      }
+
+      const ref: PlausibleAnchor | null =
+        lastValid ?? (anchor && tMs >= anchor.timeMs ? anchor : null);
+
+      if (ref && !isPlausibleFlightMovement(ref.lat, ref.lon, ref.timeMs, lat, lon, tMs)) {
+        rejected.push({ item, reason: 'SPEED_OUTLIER' });
+        continue;
+      }
+
+      accepted.push(item);
+      lastValid = { lat, lon, timeMs: tMs };
+    }
+  }
+
+  return { accepted, rejected };
+}
+
+
 
 

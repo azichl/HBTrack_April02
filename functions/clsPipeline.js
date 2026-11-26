@@ -18,7 +18,9 @@ const { messagesToRawFixes } = require("./messagesToRawFixes");
 // ─── Constants & Configuration ───────────────────────────────────────────────
 
 const BATCH_SIZE = 400;
-const HOUBARA_MAX_SPEED_KMH = 120; // Maximum plausible flight speed
+const HOUBARA_MAX_SPEED_KMH = 120; // Maximum plausible burst flight speed
+const HOUBARA_SUSTAINED_SPEED_KMH = 50; // Maximum plausible sustained daily speed
+const GPS_JITTER_TOLERANCE_KM = 15; // Tolerance for GPS/Doppler error radius on short intervals
 
 /**
  * Known CLS raw telemetry signatures mapped to exact GPS fix dates.
@@ -107,6 +109,79 @@ function calculateDistanceKm(lat1, lon1, lat2, lon2) {
       Math.sin(dLon / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return R * c;
+}
+
+function maxPlausibleDistanceKm(dtHours) {
+  const safeDt = Math.max(0.001, Math.abs(dtHours));
+  if (safeDt <= 12) {
+    return HOUBARA_MAX_SPEED_KMH * safeDt + GPS_JITTER_TOLERANCE_KM;
+  }
+  return HOUBARA_MAX_SPEED_KMH * 12 + HOUBARA_SUSTAINED_SPEED_KMH * (safeDt - 12) + GPS_JITTER_TOLERANCE_KM;
+}
+
+function isPlausibleFlightMovement(lat1, lon1, t1Ms, lat2, lon2, t2Ms) {
+  if (!isValidCoordinate(lat1, lon1) || !isValidCoordinate(lat2, lon2)) return false;
+  if (isNaN(t1Ms) || isNaN(t2Ms)) return true;
+  const dtHours = Math.max(0.001, Math.abs(t2Ms - t1Ms) / 3600000);
+  const distKm = calculateDistanceKm(lat1, lon1, lat2, lon2);
+  return distKm <= maxPlausibleDistanceKm(dtHours);
+}
+
+function buildTransmitterAnchors(txSnap) {
+  const anchors = new Map();
+  txSnap.forEach((d) => {
+    const data = d.data() || {};
+    const ptt = normalizePtt(data.platform_id || data.id || d.id);
+    const lat = Number(data.lat ?? data.latitude ?? data.last_latitude);
+    const lon = Number(data.lon ?? data.longitude ?? data.last_longitude);
+    const tsMs = safeParseTimestamp(data.lastFixAt || data.last_fix || data.live?.lastFix?.date);
+    if (ptt && isValidCoordinate(lat, lon) && !isNaN(tsMs) && tsMs > 0) {
+      const existing = anchors.get(ptt);
+      if (!existing || tsMs > existing.timeMs) {
+        anchors.set(ptt, { lat, lon, timeMs: tsMs });
+      }
+    }
+  });
+  return anchors;
+}
+
+function filterPlausibleFixesForPtt(fixes, anchor, onReject) {
+  const sorted = [...fixes].sort(
+    (a, b) => safeParseTimestamp(a.fixTime || a.locationDate || a.timestamp) - safeParseTimestamp(b.fixTime || b.locationDate || b.timestamp)
+  );
+  let startIdx = 0;
+
+  if (!anchor && sorted.length >= 3) {
+    const t0 = safeParseTimestamp(sorted[0].fixTime || sorted[0].locationDate || sorted[0].timestamp);
+    const t1 = safeParseTimestamp(sorted[1].fixTime || sorted[1].locationDate || sorted[1].timestamp);
+    const t2 = safeParseTimestamp(sorted[2].fixTime || sorted[2].locationDate || sorted[2].timestamp);
+    const p01 = isPlausibleFlightMovement(sorted[0].lat, sorted[0].lon, t0, sorted[1].lat, sorted[1].lon, t1);
+    const p12 = isPlausibleFlightMovement(sorted[1].lat, sorted[1].lon, t1, sorted[2].lat, sorted[2].lon, t2);
+    const p02 = isPlausibleFlightMovement(sorted[0].lat, sorted[0].lon, t0, sorted[2].lat, sorted[2].lon, t2);
+    if (!p01 && p12 && !p02) {
+      if (onReject) onReject(sorted[0]);
+      startIdx = 1;
+    }
+  }
+
+  const accepted = [];
+  let lastValid = null;
+  for (let i = startIdx; i < sorted.length; i++) {
+    const f = sorted[i];
+    const tMs = safeParseTimestamp(f.fixTime || f.locationDate || f.timestamp);
+    if (!isValidCoordinate(f.lat, f.lon) || isNaN(tMs)) {
+      if (onReject) onReject(f);
+      continue;
+    }
+    const ref = lastValid || (anchor && tMs >= anchor.timeMs ? anchor : null);
+    if (ref && !isPlausibleFlightMovement(ref.lat, ref.lon, ref.timeMs, f.lat, f.lon, tMs)) {
+      if (onReject) onReject(f);
+      continue;
+    }
+    accepted.push(f);
+    lastValid = { lat: f.lat, lon: f.lon, timeMs: tMs };
+  }
+  return accepted;
 }
 
 /**
@@ -377,7 +452,26 @@ async function classifyAndPromoteBatch(db, rawRecords, onProgress) {
     }
   }
 
-  // 1. Write to argos_data, argos_positions, and positions in batches
+  // Load existing transmitters and birds before writing so speed outliers are rejected up front
+  const [txSnap, birdsSnap] = await Promise.all([
+    db.collection("transmitters").get(),
+    db.collection("birds").get(),
+  ]);
+  const txAnchors = buildTransmitterAnchors(txSnap);
+
+  const acceptedByPtt = new Map();
+  for (const [pttId, fixes] of fixesByPtt.entries()) {
+    const anchor = txAnchors.get(pttId) || null;
+    const accepted = filterPlausibleFixesForPtt(fixes, anchor, (f) => {
+      f.accepted = false;
+      f.rejectReason = "SPEED_OUTLIER";
+    });
+    if (accepted.length > 0) {
+      acceptedByPtt.set(pttId, accepted);
+    }
+  }
+
+  // 1. Write to argos_data (audit log), argos_positions (accepted only), and positions (accepted only)
   log(`[Pipeline] Writing ${classifiedFixes.length} classified fixes to Firestore...`);
   let batch = db.batch();
   let countInBatch = 0;
@@ -388,12 +482,12 @@ async function classifyAndPromoteBatch(db, rawRecords, onProgress) {
     batch.set(argosDataRef, fix, { merge: true });
     countInBatch++;
 
-    // Write to backward-compatible argos_positions collection
-    const legacyArgosRef = db.collection("argos_positions").doc(docId);
-    batch.set(legacyArgosRef, fix, { merge: true });
-    countInBatch++;
-
     if (fix.accepted) {
+      // Write to backward-compatible argos_positions collection
+      const legacyArgosRef = db.collection("argos_positions").doc(docId);
+      batch.set(legacyArgosRef, fix, { merge: true });
+      countInBatch++;
+
       const posRef = db.collection("positions").doc(docId);
       batch.set(posRef, {
         id: posRef.id,
@@ -425,13 +519,7 @@ async function classifyAndPromoteBatch(db, rawRecords, onProgress) {
   }
 
   // 2. Debounced per-PTT Promotion (MAX fixTime -> transmitters/{pttId})
-  log(`[Pipeline] Promoting latest fixes for ${fixesByPtt.size} active PTTs...`);
-
-  // Load existing transmitters and birds for linking
-  const [txSnap, birdsSnap] = await Promise.all([
-    db.collection("transmitters").get(),
-    db.collection("birds").get(),
-  ]);
+  log(`[Pipeline] Promoting latest fixes for ${acceptedByPtt.size} active PTTs...`);
 
   const existingTransmitters = new Map();
   txSnap.forEach((d) => existingTransmitters.set(d.id, { id: d.id, ...d.data() }));
@@ -449,30 +537,9 @@ async function classifyAndPromoteBatch(db, rawRecords, onProgress) {
   let transmittersUpdated = 0;
   let transmittersCreated = 0;
 
-  for (const [pttId, fixes] of fixesByPtt.entries()) {
-    // Sort ascending by fixTime to evaluate chronologically
-    fixes.sort((a, b) => new Date(a.fixTime).getTime() - new Date(b.fixTime).getTime());
-
-    // Speed outlier rejection check
-    let lastValid = null;
-    const acceptedChronological = [];
-    for (const f of fixes) {
-      if (lastValid) {
-        const dtHours = Math.max(0.001, (new Date(f.fixTime).getTime() - new Date(lastValid.fixTime).getTime()) / 3600000);
-        const distKm = calculateDistanceKm(lastValid.lat, lastValid.lon, f.lat, f.lon);
-        const speed = distKm / dtHours;
-        if (speed > HOUBARA_MAX_SPEED_KMH && dtHours < 12) {
-          // Reject speed outlier
-          f.accepted = false;
-          f.rejectReason = "SPEED_OUTLIER";
-          continue;
-        }
-      }
-      acceptedChronological.push(f);
-      lastValid = f;
-    }
-
+  for (const [pttId, acceptedChronological] of acceptedByPtt.entries()) {
     if (acceptedChronological.length === 0) continue;
+    const fixes = fixesByPtt.get(pttId) || acceptedChronological;
 
     // Pick accepted location with MAX(fixTime)
     const latestFix = acceptedChronological[acceptedChronological.length - 1];
@@ -1165,13 +1232,12 @@ async function ingestPositionsCore(db, options = {}, onProgress) {
 
   log(`[IngestPositions] Valid mapped rows: ${mapResult.rows.length}, Skipped: ${mapResult.skipped.length}`);
 
-  const fixes = [];
-  const newestGpsPerPtt = {};
-  const newestDopplerPerPtt = {};
+  const rawFixesByPtt = new Map();
 
   for (const row of mapResult.rows) {
     const ptt = normalizePtt(row.pttId);
     if (!ptt) continue;
+    if (!isValidCoordinate(row.lat, row.lon)) continue;
     const locDateMs = safeParseTimestamp(row.locationDate);
     if (isNaN(locDateMs) || locDateMs <= 0) continue;
 
@@ -1204,17 +1270,38 @@ async function ingestPositionsCore(db, options = {}, onProgress) {
       updatedAt: new Date().toISOString(),
     };
 
-    fixes.push(fixObj);
+    if (!rawFixesByPtt.has(ptt)) rawFixesByPtt.set(ptt, []);
+    rawFixesByPtt.get(ptt).push(fixObj);
+  }
 
-    if (locType === "GPS") {
-      if (!newestGpsPerPtt[ptt] || locDateMs > newestGpsPerPtt[ptt].ms) {
-        newestGpsPerPtt[ptt] = { ms: locDateMs, iso: isoDate };
-      }
-    } else {
-      if (!newestDopplerPerPtt[ptt] || locDateMs > newestDopplerPerPtt[ptt].ms) {
-        newestDopplerPerPtt[ptt] = { ms: locDateMs, iso: isoDate };
+  const txSnap = await db.collection("transmitters").get();
+  const txAnchors = buildTransmitterAnchors(txSnap);
+
+  const fixes = [];
+  const newestGpsPerPtt = {};
+  const newestDopplerPerPtt = {};
+  let outlierCount = 0;
+
+  for (const [ptt, pttFixes] of rawFixesByPtt.entries()) {
+    const accepted = filterPlausibleFixesForPtt(pttFixes, txAnchors.get(ptt) || null, () => {
+      outlierCount++;
+    });
+    for (const fixObj of accepted) {
+      fixes.push(fixObj);
+      const locDateMs = safeParseTimestamp(fixObj.locationDate);
+      if (fixObj.locationType === "GPS") {
+        if (!newestGpsPerPtt[ptt] || locDateMs > newestGpsPerPtt[ptt].ms) {
+          newestGpsPerPtt[ptt] = { ms: locDateMs, iso: fixObj.locationDate };
+        }
+      } else {
+        if (!newestDopplerPerPtt[ptt] || locDateMs > newestDopplerPerPtt[ptt].ms) {
+          newestDopplerPerPtt[ptt] = { ms: locDateMs, iso: fixObj.locationDate };
+        }
       }
     }
+  }
+  if (outlierCount > 0) {
+    log(`[IngestPositions] Rejected ${outlierCount} implausible speed/distance outlier(s).`);
   }
 
   let newDocs = 0;
