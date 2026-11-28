@@ -7,6 +7,7 @@ import { db } from '../firebase';
 import { safeParseTimestamp, getYearMonthKey, getCurrentYearMonthKey, classifyLocationType, isHighQualityFix, isValidCoordinate, normalizePttId, makeDeterministicFixDocId, filterPlausibleFixesByPtt, type PlausibleAnchor } from '../utils/formatting';
 import { buildFixes, lastFix, type RawFix, type Fix } from '../utils/positionsEngine';
 import { ArgosMessage, StatusHistoryRecord, Transmitter, Position } from '../types';
+import type { GarminTrack } from '../utils/gpxParser';
 import { KNOWN_CLS_RAW_LOCATION_DATES, decodeBatteryVoltage } from './argosService';
 import { trackedGetDocs, trackedGetDoc, trackedOnSnapshot, trackedOnDocSnapshot } from '../src/perf/firestoreTracked';
 import { resolveTimes, parseUtc } from '../src/features/track-order/fixTime';
@@ -1991,4 +1992,25 @@ export const purgeInvalidCoordinates = async (onProgress?: (msg: string) => void
     onProgress?.(`❌ Purge error: ${(err as any).message}`);
   }
   return count;
+};
+
+// ─── Garmin GPX Tracks Persistence ───────────────────────────────────────────
+
+export const saveGarminTrack = async (track: GarminTrack): Promise<void> => {
+  await setDoc(doc(db, 'garmin_tracks', track.id), track);
+};
+
+export const loadGarminTracks = async (): Promise<GarminTrack[]> => {
+  try {
+    const snap = await getDocs(collection(db, 'garmin_tracks'));
+    const tracks = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })) as GarminTrack[];
+    return tracks.sort((a, b) => (b.uploadedAt || '').localeCompare(a.uploadedAt || ''));
+  } catch (err) {
+    console.warn('[Firestore] Failed to load garmin_tracks:', err);
+    return [];
+  }
+};
+
+export const deleteGarminTrackFromFirestore = async (id: string): Promise<void> => {
+  await deleteDoc(doc(db, 'garmin_tracks', id));
 };

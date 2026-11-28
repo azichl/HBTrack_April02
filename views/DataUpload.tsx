@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
-import { UploadCloud, FileSpreadsheet, CheckCircle, Database, FileText, Server, Globe, Key, RefreshCw, ShieldCheck, Activity, User, Lock, Play, Table as TableIcon, Download, ToggleLeft, ToggleRight, Link as LinkIcon, List, Clock, BarChart3, Wifi, Layers, Globe2, AlertTriangle, Calendar, Link2, FileType, Radio, Info, HelpCircle, FileDown, ChevronDown, X } from 'lucide-react';
+import React, { useState, useEffect } from 'react';
+import { UploadCloud, FileSpreadsheet, CheckCircle, Database, FileText, Server, Globe, Key, RefreshCw, ShieldCheck, Activity, User, Lock, Play, Table as TableIcon, Download, ToggleLeft, ToggleRight, Link as LinkIcon, List, Clock, BarChart3, Wifi, Layers, Globe2, AlertTriangle, Calendar, Link2, FileType, Radio, Info, HelpCircle, FileDown, ChevronDown, X, Route, Trash2 } from 'lucide-react';
+import { parseGpxFile } from '../utils/gpxParser';
 import { HoubaraIcon } from '../components/HoubaraIcon';
 import { useAppStore } from '../store/appStore';
 import { ArgosMessage, ArgosDevice, ArgosDoppler, ArgosCount, Transmitter, Bird as BirdType } from '../types';
@@ -46,7 +47,7 @@ const opIdMap: Record<ApiOperation, OpId> = {
     'retrieve-doppler': 'dopplerData',
     'retrieve-bulk-count': 'messageCountCheck',
 };
-type UploadType = 'transmitters' | 'birds' | 'argos_data';
+type UploadType = 'transmitters' | 'birds' | 'argos_data' | 'garmin_gpx';
 
 const generateMockArgosData = (operation: ApiOperation): any[] => {
     if (operation === 'retrieve-positions' || operation === 'retrieve-positions-fallback') {
@@ -98,7 +99,12 @@ export const DataUpload = () => {
       syncArgosToFirebase, 
       importTransmitters, importBirds, assignTransmitterToBird, transmitters,
       refreshMonitoringData,
+      garminTracks, addGarminTrack, removeGarminTrack, loadGarminTracksAction,
   } = useAppStore();
+
+  useEffect(() => {
+      loadGarminTracksAction().catch(console.warn);
+  }, [loadGarminTracksAction]);
 
   const isMobileScreen = typeof window !== 'undefined' ? window.innerWidth < 768 : false;
 
@@ -335,6 +341,19 @@ export const DataUpload = () => {
     setUploadMessage('');
 
     try {
+        if (uploadType === 'garmin_gpx' || file.name.toLowerCase().endsWith('.gpx')) {
+            if (!file.name.toLowerCase().endsWith('.gpx')) {
+                throw new Error('Please upload a valid Garmin .gpx file.');
+            }
+            const track = await parseGpxFile(file, garminTracks.length);
+            await addGarminTrack(track);
+            setUploadStatus('success');
+            setUploadMessage(
+                `Uploaded Garmin GPX "${track.name}" (${track.pointCount} track points, ${track.waypointCount} waypoints, ${track.distanceKm} km). Enable it on Live Map via Map Layers.`
+            );
+            return;
+        }
+
         let rawData: any[] = [];
         if (file.name.toLowerCase().endsWith('.csv')) {
             rawData = await parseCSV(file);
@@ -1314,6 +1333,12 @@ export const DataUpload = () => {
                   columns: ['Device ID (Required)', 'Unit type', 'Location class', 'Location type', 'Doppler Error radius (m)', 'Location date', 'Longitude', 'Latitude'],
                   desc: 'Upload raw tracking data. Supports standard Argos CLS CSV/Excel exports.'
               };
+          case 'garmin_gpx':
+              return {
+                  title: 'Garmin GPS Trajet (GPX)',
+                  columns: ['<trk> / <trkpt> (Track points)', '<rte> / <rtept> (Route points)', '<wpt> (Waypoints)', '<ele> & <time> (Optional metadata)'],
+                  desc: 'Upload a Garmin GPX track file (.gpx). Saved to Firebase and toggleable on the Live Map under Map Layers → Garmin GPS (GPX).'
+              };
       }
   };
 
@@ -1525,7 +1550,8 @@ export const DataUpload = () => {
                         {[
                             { id: 'transmitters', label: 'Transmitters', icon: Radio },
                             { id: 'birds', label: 'Bird Database', icon: null },
-                            { id: 'argos_data', label: 'Argos Data', icon: Database }
+                            { id: 'argos_data', label: 'Argos Data', icon: Database },
+                            { id: 'garmin_gpx', label: 'Garmin GPS (GPX)', icon: Route }
                         ].map((type) => {
                             const Icon = type.icon;
                             return (
@@ -1558,12 +1584,14 @@ export const DataUpload = () => {
                     >
                         <UploadCloud size={32} className={`mb-2 ${dragActive ? 'text-brand-500' : 'text-gray-400'}`} />
                         <p className="text-sm font-medium text-gray-900 dark:text-white">Drag & Drop file here</p>
-                        <p className="text-xs text-gray-500 dark:text-gray-400 mb-3">CSV, Excel (.xlsx, .xls)</p>
+                        <p className="text-xs text-gray-500 dark:text-gray-400 mb-3">
+                            {uploadType === 'garmin_gpx' ? 'Garmin GPS Track (.gpx)' : 'CSV, Excel (.xlsx, .xls)'}
+                        </p>
                         <input 
                             type="file" 
                             id="file-upload" 
                             className="hidden" 
-                            accept=".csv, .xlsx, .xls" 
+                            accept={uploadType === 'garmin_gpx' ? '.gpx' : '.csv, .xlsx, .xls'} 
                             onChange={handleChange}
                         />
                         <label 
@@ -1656,6 +1684,32 @@ export const DataUpload = () => {
                                 <p className="font-bold">{uploadStatus === 'error' ? 'Import Failed' : 'Import Successful'}</p>
                                 <p className="mt-0.5 opacity-90">{uploadMessage}</p>
                             </div>
+                        </div>
+                    )}
+
+                    {uploadType === 'garmin_gpx' && garminTracks.length > 0 && (
+                        <div className="bg-gray-50 dark:bg-slate-900 rounded-xl border border-gray-200 dark:border-slate-700 p-3 space-y-2 max-h-40 overflow-y-auto">
+                            <div className="text-[11px] font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wider flex items-center justify-between">
+                                <span className="flex items-center gap-1.5"><Route size={13} className="text-orange-500" /> Uploaded Garmin GPX Trajets ({garminTracks.length})</span>
+                            </div>
+                            {garminTracks.map((t) => (
+                                <div key={t.id} className="flex items-center justify-between bg-white dark:bg-slate-800 px-3 py-2 rounded-lg border border-gray-100 dark:border-slate-700 text-xs">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                        <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: t.color || '#f97316' }} />
+                                        <span className="font-bold text-gray-800 dark:text-white truncate">{t.name}</span>
+                                        <span className="text-[11px] text-gray-500 dark:text-gray-400 flex-shrink-0">
+                                            {t.distanceKm} km · {t.pointCount} pts{t.waypointCount > 0 ? ` · ${t.waypointCount} wpts` : ''}
+                                        </span>
+                                    </div>
+                                    <button
+                                        onClick={() => removeGarminTrack(t.id)}
+                                        className="p-1 text-gray-400 hover:text-red-600 rounded transition-colors flex-shrink-0"
+                                        title="Delete GPX track"
+                                    >
+                                        <Trash2 size={14} />
+                                    </button>
+                                </div>
+                            ))}
                         </div>
                     )}
                 </div>

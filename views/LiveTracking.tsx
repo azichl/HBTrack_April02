@@ -1,5 +1,5 @@
 import React, { Component, useState, useEffect, useMemo, useRef, useCallback } from 'react';
-import { Layers, CircleDot, CheckCircle2, Check, ChevronDown, CloudSun, Search, Maximize, Minimize, Battery, Clock, Map as MapIcon, Wind, History, GripHorizontal, Cloud, X, Satellite, Calendar, ThermometerSun, Radio, Navigation, Globe, MapPin, ExternalLink, Loader2, Sparkles, BrainCircuit, Crosshair, Languages, Ruler, Trash2, PieChart as PieChartIcon, Droplets, SlidersHorizontal, Tent, Compass, FileSpreadsheet } from 'lucide-react';
+import { Layers, CircleDot, CheckCircle2, Check, ChevronDown, CloudSun, Search, Maximize, Minimize, Battery, Clock, Map as MapIcon, Wind, History, GripHorizontal, Cloud, X, Satellite, Calendar, ThermometerSun, Radio, Navigation, Globe, MapPin, ExternalLink, Loader2, Sparkles, BrainCircuit, Crosshair, Languages, Ruler, Trash2, PieChart as PieChartIcon, Droplets, SlidersHorizontal, Tent, Compass, FileSpreadsheet, Route } from 'lucide-react';
 import { MapContainer, TileLayer, Marker, Popup, ZoomControl, ScaleControl, useMapEvents, Tooltip, useMap, Polyline, CircleMarker, GeoJSON } from 'react-leaflet';
 import { PieChart, Pie, Cell, Tooltip as RechartsTooltip, ResponsiveContainer } from 'recharts';
 import L from 'leaflet';
@@ -1351,8 +1351,14 @@ const LiveTrackingInner = () => {
       cacheQGISGeoJSON,
       setExportedMapView,
       setQgisConnectActiveTab,
-      setActiveTab
+      setActiveTab,
+      garminTracks,
+      loadGarminTracksAction
   } = useAppStore();
+
+  useEffect(() => {
+    loadGarminTracksAction().catch(console.warn);
+  }, [loadGarminTracksAction]);
   
   const [confirmDeadTransmitter, setConfirmDeadTransmitter] = useState<Transmitter | null>(null);
   
@@ -1404,6 +1410,7 @@ const LiveTrackingInner = () => {
   const [activeWeatherLayer, setActiveWeatherLayer] = useState('none');
   const [showLabels, setShowLabels] = useState(false);
   const [showFieldCamps, setShowFieldCamps] = useState(true);
+  const [showGarminTracks, setShowGarminTracks] = useState(true);
   const [showDegradedFixes, setShowDegradedFixes] = useState(false);
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
 
@@ -3039,6 +3046,82 @@ const LiveTrackingInner = () => {
                 </Marker>
             ))}
 
+            {/* Garmin GPS Trajets (GPX) */}
+            {showGarminTracks && garminTracks.map((track) => {
+                const trackColor = track.color || '#f97316';
+                const latLngs: [number, number][] = (track.points || []).map(pt => [pt.lat, pt.lon]);
+                const firstPt = latLngs[0];
+                const lastPt = latLngs[latLngs.length - 1];
+                return (
+                    <React.Fragment key={track.id}>
+                        {latLngs.length >= 2 && (
+                            <Polyline
+                                positions={latLngs}
+                                pathOptions={{ color: trackColor, weight: 3.5, opacity: 0.9 }}
+                            >
+                                <Popup minWidth={210}>
+                                    <div className="p-1 space-y-1.5 text-xs">
+                                        <div className="flex items-center gap-2 font-bold text-gray-900 border-b border-gray-100 pb-1">
+                                            <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: trackColor }} />
+                                            <span className="truncate">{track.name}</span>
+                                        </div>
+                                        <div className="text-gray-600 space-y-0.5">
+                                            <div>Distance: <span className="font-semibold text-gray-900">{track.distanceKm} km</span></div>
+                                            <div>Points: <span className="font-semibold text-gray-900">{track.pointCount}</span></div>
+                                            {track.startTime && <div>Start: <span className="font-mono">{formatDateTime(track.startTime)}</span></div>}
+                                            {track.endTime && <div>End: <span className="font-mono">{formatDateTime(track.endTime)}</span></div>}
+                                        </div>
+                                        {firstPt && (
+                                            <button
+                                                onClick={() => setCustomFlyTo({ lat: firstPt[0], lon: firstPt[1] })}
+                                                className="w-full mt-1 py-1 px-2 bg-orange-50 hover:bg-orange-100 text-orange-700 font-bold rounded border border-orange-200 flex items-center justify-center gap-1"
+                                            >
+                                                <Crosshair size={12} /> Center on Track
+                                            </button>
+                                        )}
+                                    </div>
+                                </Popup>
+                            </Polyline>
+                        )}
+                        {firstPt && (
+                            <CircleMarker
+                                center={firstPt}
+                                radius={5}
+                                pathOptions={{ color: '#ffffff', weight: 2, fillColor: '#16a34a', fillOpacity: 1 }}
+                            >
+                                <Tooltip direction="top">{track.name} (Start)</Tooltip>
+                            </CircleMarker>
+                        )}
+                        {lastPt && latLngs.length > 1 && (
+                            <CircleMarker
+                                center={lastPt}
+                                radius={5}
+                                pathOptions={{ color: '#ffffff', weight: 2, fillColor: trackColor, fillOpacity: 1 }}
+                            >
+                                <Tooltip direction="top">{track.name} (End)</Tooltip>
+                            </CircleMarker>
+                        )}
+                        {(track.waypoints || []).map((wp, wIdx) => (
+                            <CircleMarker
+                                key={`${track.id}-wp-${wIdx}`}
+                                center={[wp.lat, wp.lon]}
+                                radius={5}
+                                pathOptions={{ color: '#ffffff', weight: 1.5, fillColor: trackColor, fillOpacity: 0.95 }}
+                            >
+                                <Popup>
+                                    <div className="text-xs space-y-0.5">
+                                        <div className="font-bold text-gray-900">{wp.name || `Waypoint ${wIdx + 1}`}</div>
+                                        {wp.desc && <div className="text-gray-600">{wp.desc}</div>}
+                                        {wp.ele !== undefined && <div>Elevation: {Math.round(wp.ele)} m</div>}
+                                        <div className="font-mono text-[11px] text-gray-500">{wp.lat.toFixed(5)}, {wp.lon.toFixed(5)}</div>
+                                    </div>
+                                </Popup>
+                            </CircleMarker>
+                        ))}
+                    </React.Fragment>
+                );
+            })}
+
             {/* Weather Popup */}
             {tempPopup && (
                 <Popup position={[tempPopup.lat, tempPopup.lon]} className="weather-mini-popup">
@@ -3438,6 +3521,18 @@ const LiveTrackingInner = () => {
                     <label className="flex items-center gap-3 px-3 py-2 rounded-md hover:bg-gray-50 cursor-pointer">
                       <input 
                         type="checkbox" 
+                        checked={showGarminTracks}
+                        onChange={(e) => setShowGarminTracks(e.target.checked)}
+                        className="rounded text-brand-500 focus:ring-brand-500" 
+                      />
+                      <span className="text-sm text-gray-700 flex items-center gap-2">
+                        <Route size={14} className="text-orange-500" />
+                        <span>Garmin GPS (GPX){garminTracks.length > 0 ? ` (${garminTracks.length})` : ''}</span>
+                      </span>
+                    </label>
+                    <label className="flex items-center gap-3 px-3 py-2 rounded-md hover:bg-gray-50 cursor-pointer">
+                      <input 
+                        type="checkbox" 
                         checked={showDegradedFixes}
                         onChange={(e) => setShowDegradedFixes(e.target.checked)}
                         className="rounded text-brand-500 focus:ring-brand-500" 
@@ -3657,6 +3752,18 @@ const LiveTrackingInner = () => {
                                 <span className="text-sm text-gray-700 flex items-center gap-2">
                                     <Tent size={14} className="text-emerald-600" />
                                     <span>مخيمات الميدان (Field Camps)</span>
+                                </span>
+                            </label>
+                            <label className="flex items-center gap-3 px-3 py-2 rounded-md hover:bg-gray-50 cursor-pointer">
+                                <input 
+                                    type="checkbox" 
+                                    checked={showGarminTracks}
+                                    onChange={(e) => setShowGarminTracks(e.target.checked)}
+                                    className="rounded text-brand-500 focus:ring-brand-500" 
+                                />
+                                <span className="text-sm text-gray-700 flex items-center gap-2">
+                                    <Route size={14} className="text-orange-500" />
+                                    <span>Garmin GPS (GPX){garminTracks.length > 0 ? ` (${garminTracks.length})` : ''}</span>
                                 </span>
                             </label>
                             <label className="flex items-center gap-3 px-3 py-2 rounded-md hover:bg-gray-50 cursor-pointer">

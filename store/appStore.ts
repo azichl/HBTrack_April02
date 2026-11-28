@@ -17,8 +17,10 @@ import {
   loadAllArgosPositions, bulkDeleteRecords, bulkUpdateRecords,
   recordStatusTransition, loadStatusHistoryForTransmitter, loadAllStatusHistory,
   saveLastIngestTime, loadLastIngestTime, subscribeToLastIngestTime,
-  clearTransmitterHistoryCache, syncTransmittersFromArgosData
+  clearTransmitterHistoryCache, syncTransmittersFromArgosData,
+  saveGarminTrack, loadGarminTracks, deleteGarminTrackFromFirestore
 } from '../services/firestoreService';
+import type { GarminTrack } from '../utils/gpxParser';
 import { analyzePositionsForAlerts } from '../services/alertService';
 import { decodeBatteryVoltage, KNOWN_CLS_RAW_LOCATION_DATES } from '../services/argosService';
 import { findBirdForTransmitter, isBirdLinkedToTransmitter, classifyLocationType, isValidCoordinate } from '../utils/formatting';
@@ -122,6 +124,13 @@ interface AppState {
   updateQGISLayerVisibility: (id: string, visible: boolean) => void;
   updateQGISLayerStyle: (id: string, style: QGISLayerStyle) => void;
   cacheQGISGeoJSON: (id: string, geojson: any) => void;
+
+  // Garmin GPS Trajets (GPX)
+  garminTracks: GarminTrack[];
+  setGarminTracks: (tracks: GarminTrack[]) => void;
+  addGarminTrack: (track: GarminTrack) => Promise<void>;
+  removeGarminTrack: (id: string) => Promise<void>;
+  loadGarminTracksAction: () => Promise<void>;
 
   // Shared Map State (Synchronized between Live Map & GEE Map)
   sharedMapCenter: [number, number];
@@ -818,6 +827,25 @@ export const useAppStore = create<AppState>()(
       cacheQGISGeoJSON: (id, geojson) => set((state) => ({
         qgisGeoJSONCache: { ...state.qgisGeoJSONCache, [id]: geojson }
       })),
+
+      garminTracks: [],
+      setGarminTracks: (tracks) => set({ garminTracks: tracks }),
+      addGarminTrack: async (track) => {
+        await saveGarminTrack(track);
+        set((state) => ({
+          garminTracks: [track, ...state.garminTracks.filter((t) => t.id !== track.id)],
+        }));
+      },
+      removeGarminTrack: async (id) => {
+        await deleteGarminTrackFromFirestore(id);
+        set((state) => ({
+          garminTracks: state.garminTracks.filter((t) => t.id !== id),
+        }));
+      },
+      loadGarminTracksAction: async () => {
+        const tracks = await loadGarminTracks();
+        set({ garminTracks: tracks });
+      },
 
       lastSaved: new Date().toISOString(),
       lastIngestTime: null,
@@ -2327,11 +2355,17 @@ export const useAppStore = create<AppState>()(
           });
         });
 
+        const unsubGarmin = subscribeToCollection<GarminTrack>('garmin_tracks', (tracks) => {
+          const sorted = [...tracks].sort((a, b) => (b.uploadedAt || '').localeCompare(a.uploadedAt || ''));
+          set({ garminTracks: sorted });
+        });
+
         return () => {
           unsubIngest();
           unsubTransmitters();
           unsubBirds();
           unsubPositions();
+          unsubGarmin();
         };
       },
 
