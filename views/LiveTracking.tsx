@@ -8,6 +8,7 @@ import { useAppStore } from '../store/appStore';
 import { Transmitter } from '../types';
 import { FIXED_FIELD_CAMPS } from '../constants';
 import { formatDateTime, formatUtcDateTime, formatBattery, getYearMonthKey, getCurrentYearMonthKey, safeParseTimestamp, classifyLocationType, isHighQualityFix, isValidCoordinate, findBirdForTransmitter, isBirdLinkedToTransmitter, parseReleaseDateMs } from '../utils/formatting';
+import { splitGroundSegments } from '../utils/gpxParser';
 import { canonType, mapLayers, haversineKm, type TypeFilter, type Fix } from '../utils/positionsEngine';
 import { isVisibleOnLiveMap } from '../utils/statusCalculator';
 import { fetchLSTData } from '../utils/weatherService';
@@ -3046,43 +3047,57 @@ const LiveTrackingInner = () => {
                 </Marker>
             ))}
 
-            {/* Garmin GPS Trajets (GPX) */}
+            {/* Garmin GPS Trajets (GPX) — split into ground segments (no flight links between countries) */}
             {showGarminTracks && garminTracks.map((track) => {
                 const trackColor = track.color || '#f97316';
-                const latLngs: [number, number][] = (track.points || []).map(pt => [pt.lat, pt.lon]);
-                const firstPt = latLngs[0];
-                const lastPt = latLngs[latLngs.length - 1];
+                const groundSegments = splitGroundSegments(track.points || []);
+                const groundDistKm = Math.round(
+                    groundSegments.reduce((sum, seg) => {
+                        let d = 0;
+                        for (let i = 1; i < seg.length; i++) {
+                            d += haversineKm(seg[i - 1].lat, seg[i - 1].lon, seg[i].lat, seg[i].lon);
+                        }
+                        return sum + d;
+                    }, 0) * 100
+                ) / 100;
+                const firstSeg = groundSegments[0];
+                const lastSeg = groundSegments[groundSegments.length - 1];
+                const firstPt = firstSeg?.[0] ? [firstSeg[0].lat, firstSeg[0].lon] as [number, number] : undefined;
+                const lastPt = lastSeg?.[lastSeg.length - 1] ? [lastSeg[lastSeg.length - 1].lat, lastSeg[lastSeg.length - 1].lon] as [number, number] : undefined;
                 return (
                     <React.Fragment key={track.id}>
-                        {latLngs.length >= 2 && (
-                            <Polyline
-                                positions={latLngs}
-                                pathOptions={{ color: trackColor, weight: 3.5, opacity: 0.9 }}
-                            >
-                                <Popup minWidth={210}>
-                                    <div className="p-1 space-y-1.5 text-xs">
-                                        <div className="flex items-center gap-2 font-bold text-gray-900 border-b border-gray-100 pb-1">
-                                            <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: trackColor }} />
-                                            <span className="truncate">{track.name}</span>
-                                        </div>
-                                        <div className="text-gray-600 space-y-0.5">
-                                            <div>Distance: <span className="font-semibold text-gray-900">{track.distanceKm} km</span></div>
-                                            <div>Points: <span className="font-semibold text-gray-900">{track.pointCount}</span></div>
-                                            {track.startTime && <div>Start: <span className="font-mono">{formatDateTime(track.startTime)}</span></div>}
-                                            {track.endTime && <div>End: <span className="font-mono">{formatDateTime(track.endTime)}</span></div>}
-                                        </div>
-                                        {firstPt && (
+                        {groundSegments.map((seg, segIdx) => {
+                            const segLatLngs: [number, number][] = seg.map(pt => [pt.lat, pt.lon]);
+                            if (segLatLngs.length < 2) return null;
+                            return (
+                                <Polyline
+                                    key={`${track.id}-seg-${segIdx}`}
+                                    positions={segLatLngs}
+                                    pathOptions={{ color: trackColor, weight: 3.5, opacity: 0.9 }}
+                                >
+                                    <Popup minWidth={210}>
+                                        <div className="p-1 space-y-1.5 text-xs">
+                                            <div className="flex items-center gap-2 font-bold text-gray-900 border-b border-gray-100 pb-1">
+                                                <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: trackColor }} />
+                                                <span className="truncate">{track.name}</span>
+                                            </div>
+                                            <div className="text-gray-600 space-y-0.5">
+                                                <div>Ground Distance: <span className="font-semibold text-gray-900">{groundDistKm} km</span></div>
+                                                <div>Segments: <span className="font-semibold text-gray-900">{groundSegments.length}</span> · Points: <span className="font-semibold text-gray-900">{track.pointCount}</span></div>
+                                                {track.startTime && <div>Start: <span className="font-mono">{formatDateTime(track.startTime)}</span></div>}
+                                                {track.endTime && <div>End: <span className="font-mono">{formatDateTime(track.endTime)}</span></div>}
+                                            </div>
                                             <button
-                                                onClick={() => setCustomFlyTo({ lat: firstPt[0], lon: firstPt[1] })}
+                                                onClick={() => setCustomFlyTo({ lat: segLatLngs[0][0], lon: segLatLngs[0][1] })}
                                                 className="w-full mt-1 py-1 px-2 bg-orange-50 hover:bg-orange-100 text-orange-700 font-bold rounded border border-orange-200 flex items-center justify-center gap-1"
                                             >
-                                                <Crosshair size={12} /> Center on Track
+                                                <Crosshair size={12} /> Center on Segment
                                             </button>
-                                        )}
-                                    </div>
-                                </Popup>
-                            </Polyline>
-                        )}
+                                        </div>
+                                    </Popup>
+                                </Polyline>
+                            );
+                        })}
                         {firstPt && (
                             <CircleMarker
                                 center={firstPt}
@@ -3092,7 +3107,7 @@ const LiveTrackingInner = () => {
                                 <Tooltip direction="top">{track.name} (Start)</Tooltip>
                             </CircleMarker>
                         )}
-                        {lastPt && latLngs.length > 1 && (
+                        {lastPt && (track.points?.length || 0) > 1 && (
                             <CircleMarker
                                 center={lastPt}
                                 radius={5}
