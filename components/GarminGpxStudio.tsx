@@ -25,15 +25,35 @@ const DEFAULT_SETTINGS: GarminStudioSettings = {
 
 const FitBoundsHelper: React.FC<{ bounds: L.LatLngBoundsExpression | null }> = ({ bounds }) => {
   const map = useMap();
+
+  useEffect(() => {
+    map.invalidateSize();
+    const t = setTimeout(() => map.invalidateSize(), 150);
+    const container = map.getContainer();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && container) {
+      ro = new ResizeObserver(() => {
+        map.invalidateSize();
+      });
+      ro.observe(container);
+    }
+    return () => {
+      clearTimeout(t);
+      ro?.disconnect();
+    };
+  }, [map]);
+
   useEffect(() => {
     if (bounds) {
       try {
-        map.fitBounds(bounds, { padding: [40, 40], maxZoom: 13, animate: true });
+        map.invalidateSize();
+        map.fitBounds(bounds, { padding: [40, 40], maxZoom: 13, animate: false });
       } catch {
         // Ignore empty bounds
       }
     }
   }, [bounds, map]);
+
   return null;
 };
 
@@ -390,13 +410,19 @@ export const GarminGpxStudio: React.FC = () => {
             <ZoomControl position="topright" />
             {baseMap === 'satellite' ? (
               <TileLayer
+                key="esri-satellite"
                 attribution="Esri World Imagery"
                 url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+                keepBuffer={4}
+                updateWhenIdle={false}
               />
             ) : (
               <TileLayer
+                key="osm-standard"
                 attribution="&copy; OpenStreetMap contributors"
                 url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
+                keepBuffer={4}
+                updateWhenIdle={false}
               />
             )}
             <FitBoundsHelper bounds={mapBounds} />
