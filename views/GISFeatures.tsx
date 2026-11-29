@@ -3,9 +3,10 @@ import {
   FileUp, Download, FileCode, AlertCircle, CheckCircle, FileSpreadsheet, 
   Search, MapPin, Calendar, Loader2, Bird, Crosshair, Table, ArrowLeft, 
   Layers, Activity, Skull, Zap, CalendarDays, Compass, Users2, ShieldAlert,
-  Globe
+  Globe, Route
 } from 'lucide-react';
 import { QGISConnect } from './QGISConnect';
+import { GarminGpxStudio } from '../components/GarminGpxStudio';
 import JSZip from 'jszip';
 import readXlsxFile from 'read-excel-file';
 import { useAppStore } from '../store/appStore';
@@ -1062,6 +1063,25 @@ ${coords}
           </div>
           <span className="text-brand-600 group-hover:translate-x-1 transition-transform font-bold text-xs">Convert &rarr;</span>
         </div>
+
+        {/* Garmin DriveSmart 76 & GPS GPX Studio Card */}
+        <div 
+          onClick={() => setCurrentSubView('garmin-gpx-studio')}
+          className="bg-orange-50/60 dark:bg-orange-950/10 border border-orange-200 dark:border-orange-900/30 rounded-xl p-5 hover:shadow-md cursor-pointer transition-all flex items-center justify-between group"
+        >
+          <div className="flex items-center gap-4">
+            <div className="p-3 bg-orange-600 text-white rounded-lg">
+              <Route size={24} />
+            </div>
+            <div>
+              <h3 className="font-bold text-gray-900 dark:text-white text-sm">Garmin DriveSmart 76 &amp; GPS GPX Studio</h3>
+              <p className="text-xs text-gray-500 dark:text-gray-450 mt-1">
+                Merge multiple .gpx files, convert tracks to 28-pt routes (RDP), split by Qatar / Algeria / Kazakhstan, &amp; preview on ESRI Satellite.
+              </p>
+            </div>
+          </div>
+          <span className="text-orange-600 group-hover:translate-x-1 transition-transform font-bold text-xs">Launch &rarr;</span>
+        </div>
         {categories.map((cat, catIdx) => (
           <div key={catIdx} className="space-y-4">
             <h3 className="text-xs font-bold text-gray-400 dark:text-gray-500 uppercase tracking-widest pl-1">{cat.title}</h3>
@@ -1127,6 +1147,7 @@ ${coords}
           <span className="text-[10px] font-bold text-brand-500 uppercase tracking-widest">GIS Features Portal</span>
           <h2 className="text-base font-bold text-gray-900 dark:text-white">
             {currentSubView === 'kml-converter' && 'GPS to KML Converter'}
+            {currentSubView === 'garmin-gpx-studio' && 'Garmin DriveSmart 76 & GPS GPX Studio'}
             {currentSubView === 'sensor-agg-nest' && 'SensorAggPred: Nest Predictor'}
             {currentSubView === 'sensor-agg-death' && 'SensorAggPred: Death Predictor'}
             {currentSubView === 'sensor-agg-lastpos' && 'SensorAggLastPos: Lost Device Recovery'}
@@ -1142,6 +1163,9 @@ ${coords}
           </h2>
         </div>
       </div>
+
+      {/* ─── GARMIN GPX STUDIO SUB-VIEW ─────────────────────────────────────── */}
+      {currentSubView === 'garmin-gpx-studio' && <GarminGpxStudio />}
 
       {/* ─── KML CONVERTER SUB-VIEW ──────────────────────────────────────────── */}
       {currentSubView === 'kml-converter' && (
