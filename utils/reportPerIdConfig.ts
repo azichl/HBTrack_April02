@@ -39,6 +39,14 @@ export interface PerIdReportConfig {
   mapElements?: MapElements;
   themeColors?: any;
   sectionVisibility?: Record<SectionId, boolean>;
+  selectedCampId?: string;
+  legendItems?: any[];
+  legendState?: any;
+  isLegendCustomizedByUser?: boolean;
+  showFooter?: boolean;
+  tableMode?: 'standard' | 'history_list' | 'both';
+  historyRowCount?: number;
+  mapImageFit?: 'cover' | 'contain' | 'fill';
   reportLanguage?: 'ar' | 'en';
   coordFormat?: 'DD' | 'DMM' | 'DMS';
   distUnit?: 'km' | 'mi';

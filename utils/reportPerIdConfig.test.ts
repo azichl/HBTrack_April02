@@ -18,6 +18,10 @@ describe('Per-ID Report & Map Configuration Persistence', () => {
       hasCustomViewport: true,
       customReleaseDistPos: [45.1, 64.2],
       showGraticule: true,
+      visibleCampIds: ['camp-zhezkazgan'],
+      selectedCampId: 'camp-zhezkazgan',
+      showDistanceToRelease: false,
+      legendItems: [{ id: 'release_pos', label: 'Release', color: '#701a2b', visible: false }],
     });
 
     saveReportConfigForId('244289', {
@@ -34,6 +38,10 @@ describe('Per-ID Report & Map Configuration Persistence', () => {
     expect(cfg244292?.mapCenter).toEqual([44.17, 63.68]);
     expect(cfg244292?.customReleaseDistPos).toEqual([45.1, 64.2]);
     expect(cfg244292?.showGraticule).toBe(true);
+    expect(cfg244292?.visibleCampIds).toEqual(['camp-zhezkazgan']);
+    expect(cfg244292?.selectedCampId).toBe('camp-zhezkazgan');
+    expect(cfg244292?.showDistanceToRelease).toBe(false);
+    expect(cfg244292?.legendItems?.[0]?.visible).toBe(false);
 
     expect(cfg244289?.mapZoom).toBe(9);
     expect(cfg244289?.showGraticule).toBe(false);

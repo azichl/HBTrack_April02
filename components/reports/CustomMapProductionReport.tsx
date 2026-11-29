@@ -1124,148 +1124,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
   const loadedPerIdRef = useRef<string | null>(null);
   const hasCustomViewportRef = useRef<boolean>(false);
   const savedViewportRef = useRef<{ center: [number, number]; zoom: number } | null>(null);
-
-  useEffect(() => {
-    const ptt = String(selectedPttId || '').trim();
-    if (!ptt || loadedPerIdRef.current === ptt) return;
-    loadedPerIdRef.current = ptt;
-
-    const saved = loadReportConfigForId(ptt);
-    if (saved) {
-      if (saved.hasCustomViewport && saved.mapCenter && saved.mapZoom !== undefined) {
-        hasCustomViewportRef.current = true;
-        savedViewportRef.current = { center: saved.mapCenter, zoom: saved.mapZoom };
-        if (mapInstance && (mapInstance as any)._mapPane) {
-          try {
-            mapInstance.setView(saved.mapCenter, saved.mapZoom, { animate: false });
-          } catch {}
-        }
-      } else {
-        hasCustomViewportRef.current = false;
-        savedViewportRef.current = null;
-      }
-
-      if (saved.activeBaseLayer) setActiveBaseLayer(saved.activeBaseLayer as any);
-      if (saved.showGoogleLabels !== undefined) setShowGoogleLabels(saved.showGoogleLabels);
-      if (saved.showGraticule !== undefined) setShowGraticule(saved.showGraticule);
-      if (saved.showReleaseMarker !== undefined) setShowReleaseMarker(saved.showReleaseMarker);
-      if (saved.showDistanceToRelease !== undefined) setShowDistanceToRelease(saved.showDistanceToRelease);
-      if (saved.showFlightTrack !== undefined) setShowFlightTrack(saved.showFlightTrack);
-      if (saved.visibleCampIds) setVisibleCampIds(saved.visibleCampIds);
-      if (saved.campDistToLastEnabled) setCampDistToLastEnabled(saved.campDistToLastEnabled);
-      if (saved.showCampDistance !== undefined) setShowCampDistance(saved.showCampDistance);
-      if (saved.showPttInterDistance !== undefined) setShowPttInterDistance(saved.showPttInterDistance);
-      if (saved.showAllPttCampDistance !== undefined) setShowAllPttCampDistance(saved.showAllPttCampDistance);
-      if (saved.showAllPttReleaseDistance !== undefined) setShowAllPttReleaseDistance(saved.showAllPttReleaseDistance);
-
-      setCustomCampDistPositions(saved.customCampDistPositions || {});
-      setCustomCampLabelPositions(saved.customCampLabelPositions || {});
-      setCustomReleaseDistPos(saved.customReleaseDistPos ?? null);
-      setCustomReleaseMarkerPos(saved.customReleaseMarkerPos ?? null);
-      setCustomLastPosMarkerPos(saved.customLastPosMarkerPos ?? null);
-      setCustomPttReleaseLabelPositions(saved.customPttReleaseLabelPositions || {});
-      setCustomPttLatestLabelPositions(saved.customPttLatestLabelPositions || {});
-      setCustomPttReleaseDistPositions(saved.customPttReleaseDistPositions || {});
-      setCustomPttCampDistPositions(saved.customPttCampDistPositions || {});
-      setCustomPttInterDistPositions(saved.customPttInterDistPositions || {});
-      if (saved.mapLabels) setMapLabels(saved.mapLabels);
-      if (saved.savedMeasurements) setSavedMeasurements(saved.savedMeasurements);
-
-      if (saved.mapElements) setMapElements(saved.mapElements);
-      if (saved.themeColors) setThemeColors(saved.themeColors);
-      if (saved.sectionVisibility) setSectionVisibility(prev => ({ ...prev, ...saved.sectionVisibility }));
-      if (saved.reportLanguage) setReportLanguage(saved.reportLanguage);
-      if (saved.coordFormat) setCoordFormat(saved.coordFormat);
-      if (saved.distUnit) setDistUnit(saved.distUnit);
-      if (saved.flightTrackConfig) setFlightTrackConfig(saved.flightTrackConfig);
-    } else {
-      hasCustomViewportRef.current = false;
-      savedViewportRef.current = null;
-      setCustomCampDistPositions({});
-      setCustomCampLabelPositions({});
-      setCustomReleaseDistPos(null);
-      setCustomReleaseMarkerPos(null);
-      setCustomLastPosMarkerPos(null);
-      setCustomPttReleaseLabelPositions({});
-      setCustomPttLatestLabelPositions({});
-      setCustomPttReleaseDistPositions({});
-      setCustomPttCampDistPositions({});
-      setCustomPttInterDistPositions({});
-      setSavedMeasurements([]);
-    }
-  }, [selectedPttId, mapInstance]);
-
-  const saveConfigForCurrentId = useCallback(() => {
-    const ptt = String(selectedPttId || '').trim();
-    if (!ptt) return;
-
-    let currentCenter = mapCenter;
-    let currentZoom = mapZoom;
-    if (mapInstance && (mapInstance as any)._mapPane) {
-      try {
-        const c = mapInstance.getCenter();
-        currentCenter = [c.lat, c.lng];
-        currentZoom = mapInstance.getZoom();
-      } catch {}
-    }
-
-    hasCustomViewportRef.current = true;
-    savedViewportRef.current = { center: currentCenter, zoom: currentZoom };
-
-    saveReportConfigForId(ptt, {
-      mapCenter: currentCenter,
-      mapZoom: currentZoom,
-      hasCustomViewport: true,
-      activeBaseLayer,
-      showGoogleLabels,
-      showGraticule,
-      showReleaseMarker,
-      showDistanceToRelease,
-      showFlightTrack,
-      visibleCampIds,
-      campDistToLastEnabled,
-      showCampDistance,
-      showPttInterDistance,
-      showAllPttCampDistance,
-      showAllPttReleaseDistance,
-      customCampDistPositions,
-      customCampLabelPositions,
-      customReleaseDistPos,
-      customReleaseMarkerPos,
-      customLastPosMarkerPos,
-      customPttReleaseLabelPositions,
-      customPttLatestLabelPositions,
-      customPttReleaseDistPositions,
-      customPttCampDistPositions,
-      customPttInterDistPositions,
-      mapLabels,
-      savedMeasurements,
-      mapElements,
-      themeColors,
-      sectionVisibility: sectionVisibility as any,
-      reportLanguage,
-      coordFormat,
-      distUnit,
-      flightTrackConfig,
-    });
-
-    setHistoryUploadNotice(
-      reportLanguage === 'en'
-        ? `Saved map & report configuration for ID ${ptt}.`
-        : `تم حفظ إعدادات الخريطة والتقرير للجهاز ${ptt} بنجاح.`
-    );
-    setTimeout(() => setHistoryUploadNotice(null), 3000);
-  }, [
-    selectedPttId, mapInstance, mapCenter, mapZoom,
-    activeBaseLayer, showGoogleLabels, showGraticule, showReleaseMarker,
-    showDistanceToRelease, showFlightTrack, visibleCampIds, campDistToLastEnabled,
-    showCampDistance, showPttInterDistance, showAllPttCampDistance, showAllPttReleaseDistance,
-    customCampDistPositions, customCampLabelPositions, customReleaseDistPos,
-    customReleaseMarkerPos, customLastPosMarkerPos, customPttReleaseLabelPositions,
-    customPttLatestLabelPositions, customPttReleaseDistPositions, customPttCampDistPositions,
-    customPttInterDistPositions, mapLabels, savedMeasurements, mapElements,
-    themeColors, sectionVisibility, reportLanguage, coordFormat, distUnit, flightTrackConfig
-  ]);
+  const [justSavedPerId, setJustSavedPerId] = useState<string | null>(null);
 
   // Sync with exportedMapView
   useEffect(() => {
@@ -1366,6 +1225,10 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
         if (parsed.logoRightUrl) setLogoRightUrl(parsed.logoRightUrl === '/qatar-emblem.png' ? '/external-reserves-office-logo.png' : parsed.logoRightUrl);
         if (parsed.logoRightHeight) setLogoRightHeight(parsed.logoRightHeight);
         if (parsed.logoRightWidth) setLogoRightWidth(parsed.logoRightWidth);
+
+        // Do not let global fallback defaults overwrite a transmitter's saved per-ID config
+        if (loadReportConfigForId(selectedPttId)) return;
+
         if (parsed.legendItems) setLegendItems(parsed.legendItems);
         if (parsed.showGoogleLabels !== undefined) setShowGoogleLabels(parsed.showGoogleLabels);
         if (parsed.activeBaseLayer) setActiveBaseLayer(parsed.activeBaseLayer);
@@ -1407,8 +1270,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       flightTrackConfig
     };
     localStorage.setItem('hbtrack_report_settings', JSON.stringify(settings));
-    setHistoryUploadNotice('تم بنجاح حفظ الإعدادات الافتراضية للتقرير.');
-    setTimeout(() => setHistoryUploadNotice(null), 3000);
+    saveConfigForCurrentId();
   };
 
 
@@ -2002,6 +1864,177 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
   const [isLegendCustomizedByUser, setIsLegendCustomizedByUser] = useState<boolean>(false);
   const [isLegendEditorOpen, setIsLegendEditorOpen] = useState<boolean>(false);
 
+  // Hydrate saved per-ID configuration on ID switch (placed after all report/legend state declarations)
+  useEffect(() => {
+    const ptt = String(selectedPttId || '').trim();
+    if (!ptt || loadedPerIdRef.current === ptt) return;
+    loadedPerIdRef.current = ptt;
+
+    const saved = loadReportConfigForId(ptt);
+    if (saved) {
+      if (saved.hasCustomViewport && saved.mapCenter && saved.mapZoom !== undefined) {
+        hasCustomViewportRef.current = true;
+        savedViewportRef.current = { center: saved.mapCenter, zoom: saved.mapZoom };
+        setMapCenter(saved.mapCenter);
+        setMapZoom(saved.mapZoom);
+        if (mapInstance && (mapInstance as any)._mapPane) {
+          try {
+            mapInstance.setView(saved.mapCenter, saved.mapZoom, { animate: false });
+          } catch {}
+        }
+      } else {
+        hasCustomViewportRef.current = false;
+        savedViewportRef.current = null;
+      }
+
+      if (saved.activeBaseLayer) setActiveBaseLayer(saved.activeBaseLayer as any);
+      if (saved.showGoogleLabels !== undefined) setShowGoogleLabels(saved.showGoogleLabels);
+      if (saved.showGraticule !== undefined) setShowGraticule(saved.showGraticule);
+      if (saved.showReleaseMarker !== undefined) setShowReleaseMarker(saved.showReleaseMarker);
+      if (saved.showDistanceToRelease !== undefined) setShowDistanceToRelease(saved.showDistanceToRelease);
+      if (saved.showFlightTrack !== undefined) setShowFlightTrack(saved.showFlightTrack);
+      if (saved.visibleCampIds) setVisibleCampIds(saved.visibleCampIds);
+      if (saved.campDistToLastEnabled) setCampDistToLastEnabled(saved.campDistToLastEnabled);
+      if (saved.showCampDistance !== undefined) setShowCampDistance(saved.showCampDistance);
+      if (saved.showPttInterDistance !== undefined) setShowPttInterDistance(saved.showPttInterDistance);
+      if (saved.showAllPttCampDistance !== undefined) setShowAllPttCampDistance(saved.showAllPttCampDistance);
+      if (saved.showAllPttReleaseDistance !== undefined) setShowAllPttReleaseDistance(saved.showAllPttReleaseDistance);
+      if (saved.selectedCampId) setSelectedCampId(saved.selectedCampId);
+
+      setCustomCampDistPositions(saved.customCampDistPositions || {});
+      setCustomCampLabelPositions(saved.customCampLabelPositions || {});
+      setCustomReleaseDistPos(saved.customReleaseDistPos ?? null);
+      setCustomReleaseMarkerPos(saved.customReleaseMarkerPos ?? null);
+      setCustomLastPosMarkerPos(saved.customLastPosMarkerPos ?? null);
+      setCustomPttReleaseLabelPositions(saved.customPttReleaseLabelPositions || {});
+      setCustomPttLatestLabelPositions(saved.customPttLatestLabelPositions || {});
+      setCustomPttReleaseDistPositions(saved.customPttReleaseDistPositions || {});
+      setCustomPttCampDistPositions(saved.customPttCampDistPositions || {});
+      setCustomPttInterDistPositions(saved.customPttInterDistPositions || {});
+      setMapLabels(saved.mapLabels || []);
+      setSavedMeasurements(saved.savedMeasurements || []);
+
+      if (saved.mapElements) setMapElements(saved.mapElements);
+      if (saved.themeColors) setThemeColors(saved.themeColors);
+      if (saved.sectionVisibility) setSectionVisibility(prev => ({ ...prev, ...saved.sectionVisibility }));
+      if (saved.legendItems) setLegendItems(saved.legendItems);
+      if (saved.isLegendCustomizedByUser !== undefined) setIsLegendCustomizedByUser(saved.isLegendCustomizedByUser);
+      if (saved.legendState) legendStore.set(saved.legendState);
+      if (saved.showFooter !== undefined) setShowFooter(saved.showFooter);
+      if (saved.tableMode) setTableMode(saved.tableMode);
+      if (saved.historyRowCount) setHistoryRowCount(saved.historyRowCount);
+      if (saved.mapImageFit) setMapImageFit(saved.mapImageFit);
+      if (saved.reportLanguage) setReportLanguage(saved.reportLanguage);
+      if (saved.coordFormat) setCoordFormat(saved.coordFormat);
+      if (saved.distUnit) setDistUnit(saved.distUnit);
+      if (saved.flightTrackConfig) setFlightTrackConfig(saved.flightTrackConfig);
+    } else {
+      hasCustomViewportRef.current = false;
+      savedViewportRef.current = null;
+      setCustomCampDistPositions({});
+      setCustomCampLabelPositions({});
+      setCustomReleaseDistPos(null);
+      setCustomReleaseMarkerPos(null);
+      setCustomLastPosMarkerPos(null);
+      setCustomPttReleaseLabelPositions({});
+      setCustomPttLatestLabelPositions({});
+      setCustomPttReleaseDistPositions({});
+      setCustomPttCampDistPositions({});
+      setCustomPttInterDistPositions({});
+      setMapLabels([]);
+      setSavedMeasurements([]);
+    }
+  }, [selectedPttId, mapInstance, legendStore]);
+
+  const saveConfigForCurrentId = useCallback(() => {
+    const ptt = String(selectedPttId || '').trim();
+    if (!ptt) return;
+
+    if (isTrackPreviewActive) {
+      handleApplyTrackSettings(draftTrackSettings);
+    }
+
+    let currentCenter = mapCenter;
+    let currentZoom = mapZoom;
+    if (mapInstance && (mapInstance as any)._mapPane) {
+      try {
+        const c = mapInstance.getCenter();
+        currentCenter = [c.lat, c.lng];
+        currentZoom = mapInstance.getZoom();
+      } catch {}
+    }
+
+    hasCustomViewportRef.current = true;
+    savedViewportRef.current = { center: currentCenter, zoom: currentZoom };
+
+    saveReportConfigForId(ptt, {
+      mapCenter: currentCenter,
+      mapZoom: currentZoom,
+      hasCustomViewport: true,
+      activeBaseLayer,
+      showGoogleLabels,
+      showGraticule,
+      showReleaseMarker,
+      showDistanceToRelease,
+      showFlightTrack,
+      visibleCampIds,
+      campDistToLastEnabled,
+      showCampDistance,
+      showPttInterDistance,
+      showAllPttCampDistance,
+      showAllPttReleaseDistance,
+      selectedCampId,
+      customCampDistPositions,
+      customCampLabelPositions,
+      customReleaseDistPos,
+      customReleaseMarkerPos,
+      customLastPosMarkerPos,
+      customPttReleaseLabelPositions,
+      customPttLatestLabelPositions,
+      customPttReleaseDistPositions,
+      customPttCampDistPositions,
+      customPttInterDistPositions,
+      mapLabels,
+      savedMeasurements,
+      mapElements,
+      themeColors,
+      sectionVisibility: sectionVisibility as any,
+      legendItems,
+      legendState: legendStore.get(),
+      isLegendCustomizedByUser,
+      showFooter,
+      tableMode,
+      historyRowCount,
+      mapImageFit,
+      reportLanguage,
+      coordFormat,
+      distUnit,
+      flightTrackConfig,
+    });
+
+    setJustSavedPerId(ptt);
+    setTimeout(() => setJustSavedPerId((cur) => (cur === ptt ? null : cur)), 2500);
+    setHistoryUploadNotice(
+      reportLanguage === 'en'
+        ? `Saved map & report configuration for ID ${ptt}.`
+        : `تم حفظ إعدادات الخريطة والتقرير للجهاز ${ptt} بنجاح.`
+    );
+    setTimeout(() => setHistoryUploadNotice(null), 3000);
+  }, [
+    selectedPttId, mapInstance, mapCenter, mapZoom,
+    isTrackPreviewActive, draftTrackSettings, handleApplyTrackSettings,
+    activeBaseLayer, showGoogleLabels, showGraticule, showReleaseMarker,
+    showDistanceToRelease, showFlightTrack, visibleCampIds, campDistToLastEnabled,
+    showCampDistance, showPttInterDistance, showAllPttCampDistance, showAllPttReleaseDistance,
+    selectedCampId, customCampDistPositions, customCampLabelPositions, customReleaseDistPos,
+    customReleaseMarkerPos, customLastPosMarkerPos, customPttReleaseLabelPositions,
+    customPttLatestLabelPositions, customPttReleaseDistPositions, customPttCampDistPositions,
+    customPttInterDistPositions, mapLabels, savedMeasurements, mapElements,
+    themeColors, sectionVisibility, legendItems, legendStore, isLegendCustomizedByUser,
+    showFooter, tableMode, historyRowCount, mapImageFit,
+    reportLanguage, coordFormat, distUnit, flightTrackConfig
+  ]);
+
   const handleUpdateLegendItem = useCallback((id: string, updates: Partial<CustomLegendItem>) => {
     setIsLegendCustomizedByUser(true);
     setLegendItems(prev => prev.map(item => item.id === id ? { ...item, ...updates } : item));
@@ -2283,18 +2316,22 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     const pttId = targetPttId || selectedPttId;
     if (!pttId) return;
 
+    const savedForId = loadReportConfigForId(pttId);
+
     setIsLoadingTelemetry(true);
     setHistoryUploadNotice(null);
-    setCustomCampDistPositions({});
-    setCustomCampLabelPositions({});
-    setCustomReleaseDistPos(null);
-    setCustomReleaseMarkerPos(null);
-    setCustomLastPosMarkerPos(null);
-    setCustomPttReleaseLabelPositions({});
-    setCustomPttLatestLabelPositions({});
-    setCustomPttReleaseDistPositions({});
-    setCustomPttCampDistPositions({});
-    setCustomPttInterDistPositions({});
+    if (!savedForId) {
+      setCustomCampDistPositions({});
+      setCustomCampLabelPositions({});
+      setCustomReleaseDistPos(null);
+      setCustomReleaseMarkerPos(null);
+      setCustomLastPosMarkerPos(null);
+      setCustomPttReleaseLabelPositions({});
+      setCustomPttLatestLabelPositions({});
+      setCustomPttReleaseDistPositions({});
+      setCustomPttCampDistPositions({});
+      setCustomPttInterDistPositions({});
+    }
 
     try {
       const resolved = resolveBirdOrTransmitter(pttId, transmitters, birds);
@@ -2467,10 +2504,12 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
           }
         }
 
-        setSelectedCampId(nearestCamp.id);
-        setCampDistToLastEnabled({ [nearestCamp.id]: true });
-        setShowDistanceToRelease(true);
-        setVisibleCampIds(prev => prev.includes(nearestCamp.id) ? prev : [...prev, nearestCamp.id]);
+        if (!savedForId) {
+          setSelectedCampId(nearestCamp.id);
+          setCampDistToLastEnabled({ [nearestCamp.id]: true });
+          setShowDistanceToRelease(true);
+          setVisibleCampIds(prev => prev.includes(nearestCamp.id) ? prev : [...prev, nearestCamp.id]);
+        }
 
         setHistoryRows(generatedRows);
         setHistoryUploadNotice(`تم تحميل ${gpsPositions.length} نقطة من سجل جهاز ${pttId} بنجاح!`);
@@ -2486,10 +2525,12 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
             nearestCamp = camp;
           }
         }
-        setSelectedCampId(nearestCamp.id);
-        setCampDistToLastEnabled({ [nearestCamp.id]: true });
-        setShowDistanceToRelease(true);
-        setVisibleCampIds(prev => prev.includes(nearestCamp.id) ? prev : [...prev, nearestCamp.id]);
+        if (!savedForId) {
+          setSelectedCampId(nearestCamp.id);
+          setCampDistToLastEnabled({ [nearestCamp.id]: true });
+          setShowDistanceToRelease(true);
+          setVisibleCampIds(prev => prev.includes(nearestCamp.id) ? prev : [...prev, nearestCamp.id]);
+        }
         setHistoryUploadNotice(`تم تفعيل النموذج لجهاز ${pttId}.`);
       }
     } catch (err) {
@@ -7982,11 +8023,19 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
                       <button
                         type="button"
                         onClick={saveConfigForCurrentId}
-                        className="flex items-center gap-1 px-2 py-0.5 bg-emerald-600 hover:bg-emerald-500 rounded text-[11px] font-bold transition-colors text-white"
+                        className={`flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold transition-colors text-white ${
+                          justSavedPerId === selectedPttId
+                            ? 'bg-teal-500'
+                            : 'bg-emerald-600 hover:bg-emerald-500'
+                        }`}
                         title={reportLanguage === 'en' ? `Save map layout, labels, zoom & styles for ID ${selectedPttId}` : `حفظ إعدادات الخريطة والتسميات والزوم للجهاز ${selectedPttId}`}
                       >
-                        <Save size={12} />
-                        <span>{reportLanguage === 'en' ? `Save (${selectedPttId})` : `حفظ (${selectedPttId})`}</span>
+                        {justSavedPerId === selectedPttId ? <Check size={12} /> : <Save size={12} />}
+                        <span>
+                          {justSavedPerId === selectedPttId
+                            ? (reportLanguage === 'en' ? `Saved (${selectedPttId})` : `تم الحفظ (${selectedPttId})`)
+                            : (reportLanguage === 'en' ? `Save (${selectedPttId})` : `حفظ (${selectedPttId})`)}
+                        </span>
                       </button>
                       <div className="w-px h-3.5 bg-white/25 mx-0.5" />
                       {/* Layer Quick Switcher */}
