@@ -18,9 +18,9 @@ import { createRequire } from 'module';
 
 const require = createRequire(import.meta.url);
 const OSRM_BASE = process.env.OSRM_BASE_URL || 'https://router.project-osrm.org';
-const MAX_ROAD_SNAP_METERS = 250;
-const MAX_CHORD_KM = 25;
-const MAX_GROUND_GAP_KM = 20;
+const MAX_ROAD_SNAP_METERS = 500;
+const MAX_CHORD_KM = 30;
+const MAX_GROUND_GAP_KM = 25;
 const CHUNK_SIZE = 4500;
 
 function haversineKm(lat1, lon1, lat2, lon2) {

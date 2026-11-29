@@ -38,8 +38,7 @@ export interface GarminTrack {
 }
 
 const TRACK_COLORS = ['#f97316', '#ec4899', '#8b5cf6', '#06b6d4', '#eab308', '#ef4444'];
-export const MAX_GROUND_GAP_KM = 5;
-export const MAX_TIME_GAP_MS = 20 * 60 * 1000; // 20 minutes gap starts a new segment
+export const MAX_GROUND_GAP_KM = 25;
 const RDP_ACCURACY_DEG = 0.0001; // ~11 meters shape preservation
 
 function perpendicularDegDist(pt: GarminTrackPoint, a: GarminTrackPoint, b: GarminTrackPoint): number {
@@ -90,13 +89,13 @@ export function simplifyTrackSegmentRDP(
 }
 
 /**
- * Splits a list of track points into continuous ground segments, breaking on
- * spatial jumps > `maxGapKm` or timestamp gaps > `maxTimeGapMs`.
+ * Splits a list of track points into continuous ground segments, breaking only on
+ * true inter-trip/flight jumps > `maxGapKm` (default 25 km) so no road or off-road
+ * track segments are ever dropped.
  */
 export function splitGroundSegments(
   points: GarminTrackPoint[],
-  maxGapKm = MAX_GROUND_GAP_KM,
-  maxTimeGapMs = MAX_TIME_GAP_MS
+  maxGapKm = MAX_GROUND_GAP_KM
 ): GarminTrackPoint[][] {
   if (points.length === 0) return [];
   const segments: GarminTrackPoint[][] = [];
@@ -106,15 +105,7 @@ export function splitGroundSegments(
     const prev = points[i - 1];
     const curr = points[i];
     const gapKm = haversineKm(prev.lat, prev.lon, curr.lat, curr.lon);
-    let timeBreak = false;
-    if (prev.time && curr.time) {
-      const t0 = Date.parse(prev.time);
-      const t1 = Date.parse(curr.time);
-      if (!isNaN(t0) && !isNaN(t1) && Math.abs(t1 - t0) > maxTimeGapMs) {
-        timeBreak = true;
-      }
-    }
-    if (gapKm > maxGapKm || timeBreak) {
+    if (gapKm > maxGapKm) {
       if (current.length > 0) segments.push(current);
       current = [curr];
     } else {
