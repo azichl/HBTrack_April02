@@ -47,6 +47,7 @@ import { TrackPathButton } from '../../src/components/track/TrackPathButton';
 import { Editable } from '../../src/components/report/Editable';
 import { MapLabelsOverlay } from '../../src/components/report/MapLabelsOverlay';
 import { MapLabel, ReportLegendItem, SectionId, DEFAULT_MAP_ELEMENTS, MapElements } from '../../src/types/report';
+import { loadReportConfigForId, saveReportConfigForId } from '../../utils/reportPerIdConfig';
 import { TrackPathSettings, DEFAULT_TRACK_SETTINGS } from '../../src/types/track';
 import { useReportFixes } from '../../src/features/report-track/useReportFixes';
 import { TrackOverlay, leafletAdapter } from '../../src/features/report-track/TrackOverlay';
@@ -1117,6 +1118,191 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
   } = useReportTrackSettings(selectedPttId);
 
   const [mapElements, setMapElements] = useState<MapElements>(DEFAULT_MAP_ELEMENTS);
+
+  // ─── PER-ID AUTO-SAVE & RESTORE (Zoom, Center, Labels, Periods, Colors, Sizes) ──
+  const loadedPerIdRef = useRef<string | null>(null);
+  const isHydratingPerIdRef = useRef<boolean>(false);
+  const hasCustomViewportRef = useRef<boolean>(false);
+  const isProgrammaticMoveRef = useRef<boolean>(false);
+
+  // Hydrate saved configuration whenever selectedPttId changes
+  useEffect(() => {
+    const ptt = String(selectedPttId || '').trim();
+    if (!ptt || loadedPerIdRef.current === ptt) return;
+
+    isHydratingPerIdRef.current = true;
+    const saved = loadReportConfigForId(ptt);
+
+    if (saved) {
+      if (saved.hasCustomViewport && saved.mapCenter && saved.mapZoom !== undefined) {
+        hasCustomViewportRef.current = true;
+        isProgrammaticMoveRef.current = true;
+        setMapCenter(saved.mapCenter);
+        setMapZoom(saved.mapZoom);
+        setFitKey(k => k + 1);
+        setTimeout(() => { isProgrammaticMoveRef.current = false; }, 350);
+      } else {
+        hasCustomViewportRef.current = false;
+      }
+
+      if (saved.activeBaseLayer) setActiveBaseLayer(saved.activeBaseLayer as any);
+      if (saved.showGoogleLabels !== undefined) setShowGoogleLabels(saved.showGoogleLabels);
+      if (saved.showGraticule !== undefined) setShowGraticule(saved.showGraticule);
+      if (saved.showReleaseMarker !== undefined) setShowReleaseMarker(saved.showReleaseMarker);
+      if (saved.showDistanceToRelease !== undefined) setShowDistanceToRelease(saved.showDistanceToRelease);
+      if (saved.showFlightTrack !== undefined) setShowFlightTrack(saved.showFlightTrack);
+      if (saved.visibleCampIds) setVisibleCampIds(saved.visibleCampIds);
+      if (saved.campDistToLastEnabled) setCampDistToLastEnabled(saved.campDistToLastEnabled);
+      if (saved.showCampDistance !== undefined) setShowCampDistance(saved.showCampDistance);
+      if (saved.showPttInterDistance !== undefined) setShowPttInterDistance(saved.showPttInterDistance);
+      if (saved.showAllPttCampDistance !== undefined) setShowAllPttCampDistance(saved.showAllPttCampDistance);
+      if (saved.showAllPttReleaseDistance !== undefined) setShowAllPttReleaseDistance(saved.showAllPttReleaseDistance);
+
+      setCustomCampDistPositions(saved.customCampDistPositions || {});
+      setCustomCampLabelPositions(saved.customCampLabelPositions || {});
+      setCustomReleaseDistPos(saved.customReleaseDistPos ?? null);
+      setCustomReleaseMarkerPos(saved.customReleaseMarkerPos ?? null);
+      setCustomLastPosMarkerPos(saved.customLastPosMarkerPos ?? null);
+      setCustomPttReleaseLabelPositions(saved.customPttReleaseLabelPositions || {});
+      setCustomPttLatestLabelPositions(saved.customPttLatestLabelPositions || {});
+      setCustomPttReleaseDistPositions(saved.customPttReleaseDistPositions || {});
+      setCustomPttCampDistPositions(saved.customPttCampDistPositions || {});
+      setCustomPttInterDistPositions(saved.customPttInterDistPositions || {});
+      if (saved.mapLabels) setMapLabels(saved.mapLabels);
+      if (saved.savedMeasurements) setSavedMeasurements(saved.savedMeasurements);
+
+      if (saved.mapElements) setMapElements(saved.mapElements);
+      if (saved.themeColors) setThemeColors(saved.themeColors);
+      if (saved.sectionVisibility) setSectionVisibility(prev => ({ ...prev, ...saved.sectionVisibility }));
+      if (saved.reportLanguage) setReportLanguage(saved.reportLanguage);
+      if (saved.coordFormat) setCoordFormat(saved.coordFormat);
+      if (saved.distUnit) setDistUnit(saved.distUnit);
+      if (saved.flightTrackConfig) setFlightTrackConfig(saved.flightTrackConfig);
+    } else {
+      // Fresh ID with no saved config yet: clear per-ID drag offsets & allow auto-recenter
+      hasCustomViewportRef.current = false;
+      setCustomCampDistPositions({});
+      setCustomCampLabelPositions({});
+      setCustomReleaseDistPos(null);
+      setCustomReleaseMarkerPos(null);
+      setCustomLastPosMarkerPos(null);
+      setCustomPttReleaseLabelPositions({});
+      setCustomPttLatestLabelPositions({});
+      setCustomPttReleaseDistPositions({});
+      setCustomPttCampDistPositions({});
+      setCustomPttInterDistPositions({});
+      setSavedMeasurements([]);
+    }
+
+    loadedPerIdRef.current = ptt;
+    const t = setTimeout(() => { isHydratingPerIdRef.current = false; }, 100);
+    return () => clearTimeout(t);
+  }, [selectedPttId]);
+
+  // Track user zoom & pan on Leaflet mapInstance so custom viewport is remembered per ID
+  useEffect(() => {
+    if (!mapInstance) return;
+    const onUserViewportChange = () => {
+      if (isProgrammaticMoveRef.current || isHydratingPerIdRef.current) return;
+      try {
+        const c = mapInstance.getCenter();
+        const z = mapInstance.getZoom();
+        hasCustomViewportRef.current = true;
+        setMapCenter([c.lat, c.lng]);
+        setMapZoom(z);
+      } catch {
+        // ignore
+      }
+    };
+    mapInstance.on('moveend', onUserViewportChange);
+    mapInstance.on('zoomend', onUserViewportChange);
+    return () => {
+      mapInstance.off('moveend', onUserViewportChange);
+      mapInstance.off('zoomend', onUserViewportChange);
+    };
+  }, [mapInstance]);
+
+  // Auto-save current configuration for selectedPttId whenever settings change
+  useEffect(() => {
+    const ptt = String(selectedPttId || '').trim();
+    if (!ptt || loadedPerIdRef.current !== ptt || isHydratingPerIdRef.current) return;
+
+    const timer = setTimeout(() => {
+      saveReportConfigForId(ptt, {
+        mapCenter,
+        mapZoom,
+        hasCustomViewport: hasCustomViewportRef.current,
+        activeBaseLayer,
+        showGoogleLabels,
+        showGraticule,
+        showReleaseMarker,
+        showDistanceToRelease,
+        showFlightTrack,
+        visibleCampIds,
+        campDistToLastEnabled,
+        showCampDistance,
+        showPttInterDistance,
+        showAllPttCampDistance,
+        showAllPttReleaseDistance,
+        customCampDistPositions,
+        customCampLabelPositions,
+        customReleaseDistPos,
+        customReleaseMarkerPos,
+        customLastPosMarkerPos,
+        customPttReleaseLabelPositions,
+        customPttLatestLabelPositions,
+        customPttReleaseDistPositions,
+        customPttCampDistPositions,
+        customPttInterDistPositions,
+        mapLabels,
+        savedMeasurements,
+        mapElements,
+        themeColors,
+        sectionVisibility: sectionVisibility as any,
+        reportLanguage,
+        coordFormat,
+        distUnit,
+        flightTrackConfig,
+      });
+    }, 250);
+
+    return () => clearTimeout(timer);
+  }, [
+    selectedPttId,
+    mapCenter,
+    mapZoom,
+    activeBaseLayer,
+    showGoogleLabels,
+    showGraticule,
+    showReleaseMarker,
+    showDistanceToRelease,
+    showFlightTrack,
+    visibleCampIds,
+    campDistToLastEnabled,
+    showCampDistance,
+    showPttInterDistance,
+    showAllPttCampDistance,
+    showAllPttReleaseDistance,
+    customCampDistPositions,
+    customCampLabelPositions,
+    customReleaseDistPos,
+    customReleaseMarkerPos,
+    customLastPosMarkerPos,
+    customPttReleaseLabelPositions,
+    customPttLatestLabelPositions,
+    customPttReleaseDistPositions,
+    customPttCampDistPositions,
+    customPttInterDistPositions,
+    mapLabels,
+    savedMeasurements,
+    mapElements,
+    themeColors,
+    sectionVisibility,
+    reportLanguage,
+    coordFormat,
+    distUnit,
+    flightTrackConfig,
+  ]);
 
   // Sync with exportedMapView
   useEffect(() => {
@@ -2844,6 +3030,8 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
         pts.push([activeCamp.lat, activeCamp.lon]);
       }
 
+      isProgrammaticMoveRef.current = true;
+      setTimeout(() => { isProgrammaticMoveRef.current = false; }, 350);
       if (pts.length >= 2) {
         const bounds = L.latLngBounds(pts.map(p => L.latLng(p[0], p[1])));
         mapInstance.fitBounds(bounds, { padding: [50, 50], maxZoom: 14 });
@@ -2857,11 +3045,13 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     }
   }, [mapInstance, metrics.lLat, metrics.lLon, metrics.rLat, metrics.rLon, activeCamp, mapCenter, mapZoom, activePttIds, additionalPttData]);
 
-  // Auto-recenter when telemetry loads or changes
+  // Auto-recenter when telemetry loads or changes (only when no custom viewport is saved for this ID)
   useEffect(() => {
-    if (!mapInstance) return;
+    if (!mapInstance || hasCustomViewportRef.current) return;
     const timer = setTimeout(() => {
-      handleRecenterMap();
+      if (!hasCustomViewportRef.current) {
+        handleRecenterMap();
+      }
     }, 200);
     return () => clearTimeout(timer);
   }, [mapInstance, telemetryData.lastGpsPos.lat, telemetryData.lastGpsPos.lon, selectedCampId, additionalPttData, handleRecenterMap]);
