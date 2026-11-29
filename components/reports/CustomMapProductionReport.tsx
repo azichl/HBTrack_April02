@@ -1119,30 +1119,29 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
 
   const [mapElements, setMapElements] = useState<MapElements>(DEFAULT_MAP_ELEMENTS);
 
-  // ─── PER-ID AUTO-SAVE & RESTORE (Zoom, Center, Labels, Periods, Colors, Sizes) ──
+  // ─── PER-ID SAVE & ONE-SHOT RESTORE (Non-intrusive: never locks pan/zoom/drag) ──
   const loadedPerIdRef = useRef<string | null>(null);
-  const isHydratingPerIdRef = useRef<boolean>(false);
   const hasCustomViewportRef = useRef<boolean>(false);
-  const isProgrammaticMoveRef = useRef<boolean>(false);
+  const savedViewportRef = useRef<{ center: [number, number]; zoom: number } | null>(null);
 
-  // Hydrate saved configuration whenever selectedPttId changes
   useEffect(() => {
     const ptt = String(selectedPttId || '').trim();
     if (!ptt || loadedPerIdRef.current === ptt) return;
+    loadedPerIdRef.current = ptt;
 
-    isHydratingPerIdRef.current = true;
     const saved = loadReportConfigForId(ptt);
-
     if (saved) {
       if (saved.hasCustomViewport && saved.mapCenter && saved.mapZoom !== undefined) {
         hasCustomViewportRef.current = true;
-        isProgrammaticMoveRef.current = true;
-        setMapCenter(saved.mapCenter);
-        setMapZoom(saved.mapZoom);
-        setFitKey(k => k + 1);
-        setTimeout(() => { isProgrammaticMoveRef.current = false; }, 350);
+        savedViewportRef.current = { center: saved.mapCenter, zoom: saved.mapZoom };
+        if (mapInstance && (mapInstance as any)._mapPane) {
+          try {
+            mapInstance.setView(saved.mapCenter, saved.mapZoom, { animate: false });
+          } catch {}
+        }
       } else {
         hasCustomViewportRef.current = false;
+        savedViewportRef.current = null;
       }
 
       if (saved.activeBaseLayer) setActiveBaseLayer(saved.activeBaseLayer as any);
@@ -1179,8 +1178,8 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       if (saved.distUnit) setDistUnit(saved.distUnit);
       if (saved.flightTrackConfig) setFlightTrackConfig(saved.flightTrackConfig);
     } else {
-      // Fresh ID with no saved config yet: clear per-ID drag offsets & allow auto-recenter
       hasCustomViewportRef.current = false;
+      savedViewportRef.current = null;
       setCustomCampDistPositions({});
       setCustomCampLabelPositions({});
       setCustomReleaseDistPos(null);
@@ -1193,115 +1192,78 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       setCustomPttInterDistPositions({});
       setSavedMeasurements([]);
     }
+  }, [selectedPttId, mapInstance]);
 
-    loadedPerIdRef.current = ptt;
-    const t = setTimeout(() => { isHydratingPerIdRef.current = false; }, 100);
-    return () => clearTimeout(t);
-  }, [selectedPttId]);
+  const saveConfigForCurrentId = useCallback(() => {
+    const ptt = String(selectedPttId || '').trim();
+    if (!ptt) return;
 
-  // Track user zoom & pan on Leaflet mapInstance so custom viewport is remembered per ID
-  useEffect(() => {
-    if (!mapInstance) return;
-    const onUserViewportChange = () => {
-      if (isProgrammaticMoveRef.current || isHydratingPerIdRef.current) return;
+    let currentCenter = mapCenter;
+    let currentZoom = mapZoom;
+    if (mapInstance && (mapInstance as any)._mapPane) {
       try {
         const c = mapInstance.getCenter();
-        const z = mapInstance.getZoom();
-        hasCustomViewportRef.current = true;
-        setMapCenter([c.lat, c.lng]);
-        setMapZoom(z);
-      } catch {
-        // ignore
-      }
-    };
-    mapInstance.on('moveend', onUserViewportChange);
-    mapInstance.on('zoomend', onUserViewportChange);
-    return () => {
-      mapInstance.off('moveend', onUserViewportChange);
-      mapInstance.off('zoomend', onUserViewportChange);
-    };
-  }, [mapInstance]);
+        currentCenter = [c.lat, c.lng];
+        currentZoom = mapInstance.getZoom();
+      } catch {}
+    }
 
-  // Auto-save current configuration for selectedPttId whenever settings change
-  useEffect(() => {
-    const ptt = String(selectedPttId || '').trim();
-    if (!ptt || loadedPerIdRef.current !== ptt || isHydratingPerIdRef.current) return;
+    hasCustomViewportRef.current = true;
+    savedViewportRef.current = { center: currentCenter, zoom: currentZoom };
 
-    const timer = setTimeout(() => {
-      saveReportConfigForId(ptt, {
-        mapCenter,
-        mapZoom,
-        hasCustomViewport: hasCustomViewportRef.current,
-        activeBaseLayer,
-        showGoogleLabels,
-        showGraticule,
-        showReleaseMarker,
-        showDistanceToRelease,
-        showFlightTrack,
-        visibleCampIds,
-        campDistToLastEnabled,
-        showCampDistance,
-        showPttInterDistance,
-        showAllPttCampDistance,
-        showAllPttReleaseDistance,
-        customCampDistPositions,
-        customCampLabelPositions,
-        customReleaseDistPos,
-        customReleaseMarkerPos,
-        customLastPosMarkerPos,
-        customPttReleaseLabelPositions,
-        customPttLatestLabelPositions,
-        customPttReleaseDistPositions,
-        customPttCampDistPositions,
-        customPttInterDistPositions,
-        mapLabels,
-        savedMeasurements,
-        mapElements,
-        themeColors,
-        sectionVisibility: sectionVisibility as any,
-        reportLanguage,
-        coordFormat,
-        distUnit,
-        flightTrackConfig,
-      });
-    }, 250);
+    saveReportConfigForId(ptt, {
+      mapCenter: currentCenter,
+      mapZoom: currentZoom,
+      hasCustomViewport: true,
+      activeBaseLayer,
+      showGoogleLabels,
+      showGraticule,
+      showReleaseMarker,
+      showDistanceToRelease,
+      showFlightTrack,
+      visibleCampIds,
+      campDistToLastEnabled,
+      showCampDistance,
+      showPttInterDistance,
+      showAllPttCampDistance,
+      showAllPttReleaseDistance,
+      customCampDistPositions,
+      customCampLabelPositions,
+      customReleaseDistPos,
+      customReleaseMarkerPos,
+      customLastPosMarkerPos,
+      customPttReleaseLabelPositions,
+      customPttLatestLabelPositions,
+      customPttReleaseDistPositions,
+      customPttCampDistPositions,
+      customPttInterDistPositions,
+      mapLabels,
+      savedMeasurements,
+      mapElements,
+      themeColors,
+      sectionVisibility: sectionVisibility as any,
+      reportLanguage,
+      coordFormat,
+      distUnit,
+      flightTrackConfig,
+    });
 
-    return () => clearTimeout(timer);
+    setHistoryUploadNotice(
+      reportLanguage === 'en'
+        ? `Saved map & report configuration for ID ${ptt}.`
+        : `تم حفظ إعدادات الخريطة والتقرير للجهاز ${ptt} بنجاح.`
+    );
+    setTimeout(() => setHistoryUploadNotice(null), 3000);
   }, [
-    selectedPttId,
-    mapCenter,
-    mapZoom,
-    activeBaseLayer,
-    showGoogleLabels,
-    showGraticule,
-    showReleaseMarker,
-    showDistanceToRelease,
-    showFlightTrack,
-    visibleCampIds,
-    campDistToLastEnabled,
-    showCampDistance,
-    showPttInterDistance,
-    showAllPttCampDistance,
-    showAllPttReleaseDistance,
-    customCampDistPositions,
-    customCampLabelPositions,
-    customReleaseDistPos,
-    customReleaseMarkerPos,
-    customLastPosMarkerPos,
-    customPttReleaseLabelPositions,
-    customPttLatestLabelPositions,
-    customPttReleaseDistPositions,
-    customPttCampDistPositions,
-    customPttInterDistPositions,
-    mapLabels,
-    savedMeasurements,
-    mapElements,
-    themeColors,
-    sectionVisibility,
-    reportLanguage,
-    coordFormat,
-    distUnit,
-    flightTrackConfig,
+    selectedPttId, mapInstance, mapCenter, mapZoom,
+    activeBaseLayer, showGoogleLabels, showGraticule, showReleaseMarker,
+    showDistanceToRelease, showFlightTrack, visibleCampIds, campDistToLastEnabled,
+    showCampDistance, showPttInterDistance, showAllPttCampDistance, showAllPttReleaseDistance,
+    customCampDistPositions, customCampLabelPositions, customReleaseDistPos,
+    customReleaseMarkerPos, customLastPosMarkerPos, customPttReleaseLabelPositions,
+    customPttLatestLabelPositions, customPttReleaseDistPositions, customPttCampDistPositions,
+    customPttInterDistPositions, mapLabels, savedMeasurements, mapElements,
+    themeColors, sectionVisibility, reportLanguage, coordFormat, distUnit, flightTrackConfig
   ]);
 
   // Sync with exportedMapView
@@ -3030,8 +2992,6 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
         pts.push([activeCamp.lat, activeCamp.lon]);
       }
 
-      isProgrammaticMoveRef.current = true;
-      setTimeout(() => { isProgrammaticMoveRef.current = false; }, 350);
       if (pts.length >= 2) {
         const bounds = L.latLngBounds(pts.map(p => L.latLng(p[0], p[1])));
         mapInstance.fitBounds(bounds, { padding: [50, 50], maxZoom: 14 });
@@ -3045,13 +3005,17 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     }
   }, [mapInstance, metrics.lLat, metrics.lLon, metrics.rLat, metrics.rLon, activeCamp, mapCenter, mapZoom, activePttIds, additionalPttData]);
 
-  // Auto-recenter when telemetry loads or changes (only when no custom viewport is saved for this ID)
+  // Auto-recenter when telemetry loads or changes (restores saved viewport if one exists for this ID)
   useEffect(() => {
-    if (!mapInstance || hasCustomViewportRef.current) return;
+    if (!mapInstance) return;
     const timer = setTimeout(() => {
-      if (!hasCustomViewportRef.current) {
-        handleRecenterMap();
+      if (hasCustomViewportRef.current && savedViewportRef.current) {
+        try {
+          mapInstance.setView(savedViewportRef.current.center, savedViewportRef.current.zoom, { animate: false });
+        } catch {}
+        return;
       }
+      handleRecenterMap();
     }, 200);
     return () => clearTimeout(timer);
   }, [mapInstance, telemetryData.lastGpsPos.lat, telemetryData.lastGpsPos.lon, selectedCampId, additionalPttData, handleRecenterMap]);
@@ -8007,6 +7971,17 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
                           </button>
                         </>
                       )}
+                      <div className="w-px h-3.5 bg-white/25 mx-0.5" />
+                      {/* Save Map Config for Current ID */}
+                      <button
+                        type="button"
+                        onClick={saveConfigForCurrentId}
+                        className="flex items-center gap-1 px-2 py-0.5 bg-emerald-600 hover:bg-emerald-500 rounded text-[11px] font-bold transition-colors text-white"
+                        title={reportLanguage === 'en' ? `Save map layout, labels, zoom & styles for ID ${selectedPttId}` : `حفظ إعدادات الخريطة والتسميات والزوم للجهاز ${selectedPttId}`}
+                      >
+                        <Save size={12} />
+                        <span>{reportLanguage === 'en' ? `Save (${selectedPttId})` : `حفظ (${selectedPttId})`}</span>
+                      </button>
                       <div className="w-px h-3.5 bg-white/25 mx-0.5" />
                       {/* Layer Quick Switcher */}
                       <div className="relative">
