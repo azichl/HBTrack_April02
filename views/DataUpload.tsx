@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { UploadCloud, FileSpreadsheet, CheckCircle, Database, FileText, Server, Globe, Key, RefreshCw, ShieldCheck, Activity, User, Lock, Play, Table as TableIcon, Download, ToggleLeft, ToggleRight, Link as LinkIcon, List, Clock, BarChart3, Wifi, Layers, Globe2, AlertTriangle, Calendar, Link2, FileType, Radio, Info, HelpCircle, FileDown, ChevronDown, X, Route, Trash2 } from 'lucide-react';
-import { parseGpxFile } from '../utils/gpxParser';
+import { UploadCloud, FileSpreadsheet, CheckCircle, Database, FileText, Server, Globe, Key, RefreshCw, ShieldCheck, Activity, User, Lock, Play, Table as TableIcon, Download, ToggleLeft, ToggleRight, Link as LinkIcon, List, Clock, BarChart3, Wifi, Layers, Globe2, AlertTriangle, Calendar, Link2, FileType, Radio, Info, HelpCircle, FileDown, ChevronDown, X, Route, Trash2, Sparkles } from 'lucide-react';
+import { parseGpxFile, type GarminTrack } from '../utils/gpxParser';
+import { enhanceGarminTrackAccuracy } from '../utils/trackAccuracyEnhancer';
 import { HoubaraIcon } from '../components/HoubaraIcon';
 import { useAppStore } from '../store/appStore';
 import { ArgosMessage, ArgosDevice, ArgosDoppler, ArgosCount, Transmitter, Bird as BirdType } from '../types';
@@ -116,6 +117,8 @@ export const DataUpload = () => {
   const [uploadStatus, setUploadStatus] = useState<'idle' | 'uploading' | 'success' | 'error'>('idle');
   const [uploadType, setUploadType] = useState<UploadType>('transmitters');
   const [uploadMessage, setUploadMessage] = useState<string>('');
+  const [enhancingTrackId, setEnhancingTrackId] = useState<string | null>(null);
+  const [enhanceProgress, setEnhanceProgress] = useState<string>('');
 
   // API State
   const [apiConfig, setApiConfig] = useState({
@@ -333,6 +336,30 @@ export const DataUpload = () => {
       reader.onerror = () => reject(new Error("Read error on JSON file."));
       reader.readAsText(file);
     });
+  };
+
+  const handleEnhanceGarminTrack = async (track: GarminTrack) => {
+    if (enhancingTrackId) return;
+    setEnhancingTrackId(track.id);
+    setEnhanceProgress('Analyzing track & snapping road segments...');
+    setUploadStatus('idle');
+    setUploadMessage('');
+    try {
+      const enhanced = await enhanceGarminTrackAccuracy(track, {
+        onProgress: (msg) => setEnhanceProgress(msg),
+      });
+      await addGarminTrack(enhanced);
+      setUploadStatus('success');
+      setUploadMessage(
+        `Enhanced "${enhanced.name}": snapped ${enhanced.roadSnappedSegments || 0} road segment(s) onto roads (${enhanced.pointCount} total pts, ${enhanced.distanceKm} km).`
+      );
+    } catch (err: any) {
+      setUploadStatus('error');
+      setUploadMessage(`Road enhancement failed: ${err?.message || 'Unknown error'}`);
+    } finally {
+      setEnhancingTrackId(null);
+      setEnhanceProgress('');
+    }
   };
 
   const handleUpload = async () => {
@@ -1688,26 +1715,41 @@ export const DataUpload = () => {
                     )}
 
                     {uploadType === 'garmin_gpx' && garminTracks.length > 0 && (
-                        <div className="bg-gray-50 dark:bg-slate-900 rounded-xl border border-gray-200 dark:border-slate-700 p-3 space-y-2 max-h-40 overflow-y-auto">
+                        <div className="bg-gray-50 dark:bg-slate-900 rounded-xl border border-gray-200 dark:border-slate-700 p-3 space-y-2 max-h-48 overflow-y-auto">
                             <div className="text-[11px] font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wider flex items-center justify-between">
                                 <span className="flex items-center gap-1.5"><Route size={13} className="text-orange-500" /> Uploaded Garmin GPX Trajets ({garminTracks.length})</span>
+                                {enhanceProgress && (
+                                    <span className="text-[10px] font-semibold text-brand-600 dark:text-brand-400 normal-case">{enhanceProgress}</span>
+                                )}
                             </div>
                             {garminTracks.map((t) => (
-                                <div key={t.id} className="flex items-center justify-between bg-white dark:bg-slate-800 px-3 py-2 rounded-lg border border-gray-100 dark:border-slate-700 text-xs">
+                                <div key={t.id} className="flex items-center justify-between gap-2 bg-white dark:bg-slate-800 px-3 py-2 rounded-lg border border-gray-100 dark:border-slate-700 text-xs">
                                     <div className="flex items-center gap-2 min-w-0">
                                         <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: t.color || '#f97316' }} />
                                         <span className="font-bold text-gray-800 dark:text-white truncate">{t.name}</span>
                                         <span className="text-[11px] text-gray-500 dark:text-gray-400 flex-shrink-0">
                                             {t.distanceKm} km · {t.pointCount} pts{t.waypointCount > 0 ? ` · ${t.waypointCount} wpts` : ''}
+                                            {t.roadEnhancedAt ? ' · Road-Snapped ✓' : ''}
                                         </span>
                                     </div>
-                                    <button
-                                        onClick={() => removeGarminTrack(t.id)}
-                                        className="p-1 text-gray-400 hover:text-red-600 rounded transition-colors flex-shrink-0"
-                                        title="Delete GPX track"
-                                    >
-                                        <Trash2 size={14} />
-                                    </button>
+                                    <div className="flex items-center gap-1.5 flex-shrink-0">
+                                        <button
+                                            onClick={() => handleEnhanceGarminTrack(t)}
+                                            disabled={!!enhancingTrackId}
+                                            className="px-2 py-1 bg-brand-50 hover:bg-brand-100 dark:bg-brand-900/30 dark:hover:bg-brand-900/50 text-brand-700 dark:text-brand-300 border border-brand-200 dark:border-brand-800 rounded text-[11px] font-bold flex items-center gap-1 disabled:opacity-50"
+                                            title="Snap road segments (like M-36) to OpenStreetMap roads while keeping off-road desert tracks"
+                                        >
+                                            {enhancingTrackId === t.id ? <RefreshCw size={12} className="animate-spin" /> : <Sparkles size={12} />}
+                                            <span>{enhancingTrackId === t.id ? 'Snapping...' : 'Enhance Roads'}</span>
+                                        </button>
+                                        <button
+                                            onClick={() => removeGarminTrack(t.id)}
+                                            className="p-1 text-gray-400 hover:text-red-600 rounded transition-colors"
+                                            title="Delete GPX track"
+                                        >
+                                            <Trash2 size={14} />
+                                        </button>
+                                    </div>
                                 </div>
                             ))}
                         </div>

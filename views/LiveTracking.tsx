@@ -8,7 +8,7 @@ import { useAppStore } from '../store/appStore';
 import { Transmitter } from '../types';
 import { FIXED_FIELD_CAMPS } from '../constants';
 import { formatDateTime, formatUtcDateTime, formatBattery, getYearMonthKey, getCurrentYearMonthKey, safeParseTimestamp, classifyLocationType, isHighQualityFix, isValidCoordinate, findBirdForTransmitter, isBirdLinkedToTransmitter, parseReleaseDateMs } from '../utils/formatting';
-import { splitGroundSegments } from '../utils/gpxParser';
+import { splitGroundSegments, reconstructTrackSegments } from '../utils/gpxParser';
 import { canonType, mapLayers, haversineKm, type TypeFilter, type Fix } from '../utils/positionsEngine';
 import { isVisibleOnLiveMap } from '../utils/statusCalculator';
 import { fetchLSTData } from '../utils/weatherService';
@@ -3056,7 +3056,7 @@ const LiveTrackingInner = () => {
             {/* Garmin GPS Trajets (GPX) — split into ground segments (no flight links between countries) */}
             {showGarminTracks && garminTracks.map((track) => {
                 const trackColor = track.color || '#f97316';
-                const groundSegments = splitGroundSegments(track.points || []);
+                const groundSegments = reconstructTrackSegments(track);
                 const groundDistKm = Math.round(
                     groundSegments.reduce((sum, seg) => {
                         let d = 0;

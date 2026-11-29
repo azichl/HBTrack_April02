@@ -18,7 +18,7 @@ import {
   recordStatusTransition, loadStatusHistoryForTransmitter, loadAllStatusHistory,
   saveLastIngestTime, loadLastIngestTime, subscribeToLastIngestTime,
   clearTransmitterHistoryCache, syncTransmittersFromArgosData,
-  saveGarminTrack, loadGarminTracks, deleteGarminTrackFromFirestore
+  saveGarminTrack, loadGarminTracks, deleteGarminTrackFromFirestore, hydrateGarminTrackChunks
 } from '../services/firestoreService';
 import type { GarminTrack } from '../utils/gpxParser';
 import { analyzePositionsForAlerts } from '../services/alertService';
@@ -2355,8 +2355,9 @@ export const useAppStore = create<AppState>()(
           });
         });
 
-        const unsubGarmin = subscribeToCollection<GarminTrack>('garmin_tracks', (tracks) => {
-          const sorted = [...tracks].sort((a, b) => (b.uploadedAt || '').localeCompare(a.uploadedAt || ''));
+        const unsubGarmin = subscribeToCollection<GarminTrack>('garmin_tracks', async (tracks) => {
+          const hydrated = await Promise.all(tracks.map(hydrateGarminTrackChunks));
+          const sorted = [...hydrated].sort((a, b) => (b.uploadedAt || '').localeCompare(a.uploadedAt || ''));
           set({ garminTracks: sorted });
         });
 

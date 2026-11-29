@@ -30,20 +30,73 @@ export interface GarminTrack {
   endTime?: string;
   points: GarminTrackPoint[];
   segments?: GarminTrackPoint[][];
+  segmentLengths?: number[];
   waypoints: GarminWaypoint[];
+  chunkCount?: number;
+  roadEnhancedAt?: string;
+  roadSnappedSegments?: number;
 }
 
 const TRACK_COLORS = ['#f97316', '#ec4899', '#8b5cf6', '#06b6d4', '#eab308', '#ef4444'];
-const MAX_STORED_POINTS = 4000;
-export const MAX_GROUND_GAP_KM = 20;
+export const MAX_GROUND_GAP_KM = 5;
+export const MAX_TIME_GAP_MS = 20 * 60 * 1000; // 20 minutes gap starts a new segment
+const RDP_ACCURACY_DEG = 0.0001; // ~11 meters shape preservation
+
+function perpendicularDegDist(pt: GarminTrackPoint, a: GarminTrackPoint, b: GarminTrackPoint): number {
+  const dx = b.lon - a.lon;
+  const dy = b.lat - a.lat;
+  if (dx === 0 && dy === 0) return Math.hypot(pt.lon - a.lon, pt.lat - a.lat);
+  return Math.abs(dy * pt.lon - dx * pt.lat + b.lon * a.lat - b.lat * a.lon) / Math.hypot(dx, dy);
+}
 
 /**
- * Splits a flat list of track points into continuous ground segments,
- * breaking wherever consecutive points jump more than `maxGapKm` (e.g. flights between countries).
+ * Iterative Ramer-Douglas-Peucker simplification preserving curves within `epsilonDeg`.
+ */
+export function simplifyTrackSegmentRDP(
+  points: GarminTrackPoint[],
+  epsilonDeg = RDP_ACCURACY_DEG
+): GarminTrackPoint[] {
+  if (points.length <= 2) return points;
+  const keep = new Uint8Array(points.length);
+  keep[0] = 1;
+  keep[points.length - 1] = 1;
+
+  const stack: Array<[number, number]> = [[0, points.length - 1]];
+  while (stack.length > 0) {
+    const [start, end] = stack.pop()!;
+    if (end - start <= 1) continue;
+    let maxDist = 0;
+    let idx = start;
+    const a = points[start];
+    const b = points[end];
+    for (let i = start + 1; i < end; i++) {
+      const d = perpendicularDegDist(points[i], a, b);
+      if (d > maxDist) {
+        maxDist = d;
+        idx = i;
+      }
+    }
+    if (maxDist > epsilonDeg) {
+      keep[idx] = 1;
+      stack.push([start, idx], [idx, end]);
+    }
+  }
+
+  const out: GarminTrackPoint[] = [];
+  for (let i = 0; i < points.length; i++) {
+    if (keep[i]) out.push(points[i]);
+  }
+  return out;
+}
+
+/**
+ * Splits a list of track points into continuous ground segments, breaking on
+ * spatial jumps > `maxGapKm` or timestamp gaps > `maxTimeGapMs`.
  */
 export function splitGroundSegments(
   points: GarminTrackPoint[],
-  maxGapKm = MAX_GROUND_GAP_KM
+  maxGapKm = MAX_GROUND_GAP_KM,
+  maxTimeGapMs = MAX_TIME_GAP_MS
 ): GarminTrackPoint[][] {
   if (points.length === 0) return [];
   const segments: GarminTrackPoint[][] = [];
@@ -53,7 +106,15 @@ export function splitGroundSegments(
     const prev = points[i - 1];
     const curr = points[i];
     const gapKm = haversineKm(prev.lat, prev.lon, curr.lat, curr.lon);
-    if (gapKm > maxGapKm) {
+    let timeBreak = false;
+    if (prev.time && curr.time) {
+      const t0 = Date.parse(prev.time);
+      const t1 = Date.parse(curr.time);
+      if (!isNaN(t0) && !isNaN(t1) && Math.abs(t1 - t0) > maxTimeGapMs) {
+        timeBreak = true;
+      }
+    }
+    if (gapKm > maxGapKm || timeBreak) {
       if (current.length > 0) segments.push(current);
       current = [curr];
     } else {
@@ -64,19 +125,10 @@ export function splitGroundSegments(
   return segments;
 }
 
-function downsamplePoints(points: GarminTrackPoint[], maxPoints: number): GarminTrackPoint[] {
-  if (points.length <= maxPoints) return points;
-  const step = (points.length - 1) / (maxPoints - 1);
-  const sampled: GarminTrackPoint[] = [];
-  for (let i = 0; i < maxPoints - 1; i++) {
-    sampled.push(points[Math.round(i * step)]);
-  }
-  sampled.push(points[points.length - 1]);
-  return sampled;
-}
-
 /**
- * Parses a Garmin GPX XML string into a normalized GarminTrack object.
+ * Parses a Garmin GPX XML string into a curve-faithful GarminTrack object.
+ * Uses ~11m RDP simplification per segment instead of uniform downsampling so
+ * road curves (e.g. highway M-36) remain accurate.
  */
 export function parseGpxText(xmlText: string, fileName: string, colorIndex = 0): GarminTrack {
   const parser = new DOMParser();
@@ -110,8 +162,11 @@ export function parseGpxText(xmlText: string, fileName: string, colorIndex = 0):
         const lat = Number(coord[1]);
         const ele = coord.length > 2 && typeof coord[2] === 'number' ? coord[2] : undefined;
         if (isValidCoordinate(lat, lon)) {
-          const pt: GarminTrackPoint = { lat, lon };
-          if (ele !== undefined && !isNaN(ele)) pt.ele = ele;
+          const pt: GarminTrackPoint = {
+            lat: Math.round(lat * 1e6) / 1e6,
+            lon: Math.round(lon * 1e6) / 1e6,
+          };
+          if (ele !== undefined && !isNaN(ele)) pt.ele = Math.round(ele * 10) / 10;
           if (coordTimes[idx]) pt.time = String(coordTimes[idx]);
           seg.push(pt);
         }
@@ -130,8 +185,11 @@ export function parseGpxText(xmlText: string, fileName: string, colorIndex = 0):
           const lat = Number(coord[1]);
           const ele = coord.length > 2 && typeof coord[2] === 'number' ? coord[2] : undefined;
           if (isValidCoordinate(lat, lon)) {
-            const pt: GarminTrackPoint = { lat, lon };
-            if (ele !== undefined && !isNaN(ele)) pt.ele = ele;
+            const pt: GarminTrackPoint = {
+              lat: Math.round(lat * 1e6) / 1e6,
+              lon: Math.round(lon * 1e6) / 1e6,
+            };
+            if (ele !== undefined && !isNaN(ele)) pt.ele = Math.round(ele * 10) / 10;
             if (lineTimes[idx]) pt.time = String(lineTimes[idx]);
             seg.push(pt);
           }
@@ -145,19 +203,21 @@ export function parseGpxText(xmlText: string, fileName: string, colorIndex = 0):
       const lat = Number(geom.coordinates[1]);
       const ele = geom.coordinates.length > 2 && typeof geom.coordinates[2] === 'number' ? geom.coordinates[2] : undefined;
       if (isValidCoordinate(lat, lon)) {
-        const wp: GarminWaypoint = { lat, lon };
+        const wp: GarminWaypoint = {
+          lat: Math.round(lat * 1e6) / 1e6,
+          lon: Math.round(lon * 1e6) / 1e6,
+        };
         if (props.name) wp.name = String(props.name);
         if (props.desc) wp.desc = String(props.desc);
-        if (ele !== undefined && !isNaN(ele)) wp.ele = ele;
+        if (ele !== undefined && !isNaN(ele)) wp.ele = Math.round(ele * 10) / 10;
         if (props.time) wp.time = String(props.time);
         waypoints.push(wp);
       }
     }
   }
 
-  const points = rawSegments.flat();
-
-  if (points.length === 0 && waypoints.length === 0) {
+  const rawPointCount = rawSegments.reduce((s, seg) => s + seg.length, 0);
+  if (rawPointCount === 0 && waypoints.length === 0) {
     throw new Error('No valid track points or waypoints found in GPX file.');
   }
 
@@ -168,23 +228,28 @@ export function parseGpxText(xmlText: string, fileName: string, colorIndex = 0):
     }
   }
 
+  const rdpSegments = rawSegments.map((seg) => simplifyTrackSegmentRDP(seg, RDP_ACCURACY_DEG));
+  const points = rdpSegments.flat();
+  const segmentLengths = rdpSegments.map((s) => s.length);
+
   const startTime = points.find((p) => p.time)?.time || waypoints.find((w) => w.time)?.time;
   const endTime = [...points].reverse().find((p) => p.time)?.time;
 
   const baseName = fileName.replace(/\.gpx$/i, '').trim();
   const safeIdSlug = baseName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 32) || 'track';
 
-  const sampledPoints = downsamplePoints(points, MAX_STORED_POINTS);
   const track: GarminTrack = {
     id: `gpx-${safeIdSlug}-${Date.now()}`,
     name: trackName || baseName || 'Garmin GPS Track',
     fileName,
     uploadedAt: new Date().toISOString(),
     color: TRACK_COLORS[colorIndex % TRACK_COLORS.length],
-    pointCount: points.length,
+    pointCount: rawPointCount,
     waypointCount: waypoints.length,
     distanceKm: Math.round(distanceKm * 100) / 100,
-    points: sampledPoints,
+    points,
+    segments: rdpSegments,
+    segmentLengths,
     waypoints,
   };
   if (startTime) track.startTime = startTime;
@@ -195,4 +260,30 @@ export function parseGpxText(xmlText: string, fileName: string, colorIndex = 0):
 export async function parseGpxFile(file: File, colorIndex = 0): Promise<GarminTrack> {
   const text = await file.text();
   return parseGpxText(text, file.name, colorIndex);
+}
+
+/**
+ * Rebuilds continuous ground segments from `track.segments` or `track.segmentLengths` + `track.points`,
+ * falling back to spatial/time splitting for legacy tracks.
+ */
+export function reconstructTrackSegments(track: GarminTrack): GarminTrackPoint[][] {
+  if (Array.isArray(track.segments) && track.segments.length > 0) {
+    return track.segments;
+  }
+  const pts = track.points || [];
+  if (Array.isArray(track.segmentLengths) && track.segmentLengths.length > 0) {
+    const out: GarminTrackPoint[][] = [];
+    let offset = 0;
+    for (const len of track.segmentLengths) {
+      if (len > 0 && offset < pts.length) {
+        out.push(pts.slice(offset, offset + len));
+      }
+      offset += len;
+    }
+    if (offset < pts.length) {
+      out.push(...splitGroundSegments(pts.slice(offset)));
+    }
+    if (out.length > 0) return out;
+  }
+  return splitGroundSegments(pts);
 }

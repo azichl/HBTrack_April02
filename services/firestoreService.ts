@@ -1996,14 +1996,79 @@ export const purgeInvalidCoordinates = async (onProgress?: (msg: string) => void
 
 // ─── Garmin GPX Tracks Persistence ───────────────────────────────────────────
 
+const GARMIN_CHUNK_SIZE = 4500;
+
+export const hydrateGarminTrackChunks = async (rawTrack: any): Promise<GarminTrack> => {
+  const track = { ...rawTrack } as GarminTrack;
+  if (track.chunkCount && track.chunkCount > 0 && (!track.points || track.points.length === 0)) {
+    try {
+      const chunksSnap = await getDocs(collection(db, 'garmin_tracks', track.id, 'chunks'));
+      const sorted = chunksSnap.docs
+        .map((d) => ({ idx: Number(d.id), pts: (d.data() as any).points || [] }))
+        .sort((a, b) => a.idx - b.idx);
+      track.points = sorted.flatMap((c) => c.pts);
+    } catch (err) {
+      console.warn(`[Firestore] Failed to load chunks for garmin track ${track.id}:`, err);
+    }
+  }
+  return track;
+};
+
 export const saveGarminTrack = async (track: GarminTrack): Promise<void> => {
-  await setDoc(doc(db, 'garmin_tracks', track.id), track);
+  // Never send nested arrays (`segments`) to Firestore; store `segmentLengths` + flat `points` (chunked if > 4500)
+  const { segments, ...rest } = track;
+  const segmentLengths =
+    track.segmentLengths && track.segmentLengths.length > 0
+      ? track.segmentLengths
+      : segments && segments.length > 0
+        ? segments.map((s) => s.length)
+        : undefined;
+
+  const allPoints = track.points || [];
+  // Delete any pre-existing chunks cleanly
+  try {
+    const oldChunks = await getDocs(collection(db, 'garmin_tracks', track.id, 'chunks'));
+    if (!oldChunks.empty) {
+      const delBatch = writeBatch(db);
+      oldChunks.docs.forEach((d) => delBatch.delete(d.ref));
+      await delBatch.commit();
+    }
+  } catch {
+    // ignore if none
+  }
+
+  if (allPoints.length <= GARMIN_CHUNK_SIZE) {
+    const payload: any = { ...rest, points: allPoints, chunkCount: 0 };
+    if (segmentLengths) payload.segmentLengths = segmentLengths;
+    await setDoc(doc(db, 'garmin_tracks', track.id), payload);
+    return;
+  }
+
+  const chunks: Array<typeof allPoints> = [];
+  for (let i = 0; i < allPoints.length; i += GARMIN_CHUNK_SIZE) {
+    chunks.push(allPoints.slice(i, i + GARMIN_CHUNK_SIZE));
+  }
+
+  const parentPayload: any = {
+    ...rest,
+    points: [],
+    chunkCount: chunks.length,
+  };
+  if (segmentLengths) parentPayload.segmentLengths = segmentLengths;
+  await setDoc(doc(db, 'garmin_tracks', track.id), parentPayload);
+
+  for (let i = 0; i < chunks.length; i++) {
+    await setDoc(doc(db, 'garmin_tracks', track.id, 'chunks', String(i).padStart(4, '0')), {
+      points: chunks[i],
+    });
+  }
 };
 
 export const loadGarminTracks = async (): Promise<GarminTrack[]> => {
   try {
     const snap = await getDocs(collection(db, 'garmin_tracks'));
-    const tracks = snap.docs.map(d => ({ id: d.id, ...(d.data() as any) })) as GarminTrack[];
+    const rawTracks = snap.docs.map((d) => ({ id: d.id, ...(d.data() as any) }));
+    const tracks = await Promise.all(rawTracks.map(hydrateGarminTrackChunks));
     return tracks.sort((a, b) => (b.uploadedAt || '').localeCompare(a.uploadedAt || ''));
   } catch (err) {
     console.warn('[Firestore] Failed to load garmin_tracks:', err);
@@ -2012,5 +2077,15 @@ export const loadGarminTracks = async (): Promise<GarminTrack[]> => {
 };
 
 export const deleteGarminTrackFromFirestore = async (id: string): Promise<void> => {
+  try {
+    const oldChunks = await getDocs(collection(db, 'garmin_tracks', id, 'chunks'));
+    if (!oldChunks.empty) {
+      const delBatch = writeBatch(db);
+      oldChunks.docs.forEach((d) => delBatch.delete(d.ref));
+      await delBatch.commit();
+    }
+  } catch {
+    // ignore
+  }
   await deleteDoc(doc(db, 'garmin_tracks', id));
 };
