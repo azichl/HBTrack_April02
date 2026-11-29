@@ -21,6 +21,8 @@ const DEFAULT_SETTINGS: GarminStudioSettings = {
   maxPointsPerRoute: 28,
   deduplicate: true,
   shapingPoints: true,
+  calculationMode: 'Direct',
+  maxRoutesPerFile: 20,
 };
 
 const FitBoundsHelper: React.FC<{ bounds: L.LatLngBoundsExpression | null }> = ({ bounds }) => {
@@ -131,7 +133,7 @@ export const GarminGpxStudio: React.FC = () => {
   }, [visibleRegions]);
 
   const downloadSingleRegion = (region: RegionOutput) => {
-    const xml = buildGarminGpxXml(region, settings.shapingPoints);
+    const xml = buildGarminGpxXml(region, settings.shapingPoints, settings.calculationMode);
     const blob = new Blob([xml], { type: 'application/gpx+xml;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -146,7 +148,7 @@ export const GarminGpxStudio: React.FC = () => {
     if (processed.regions.length === 0) return;
     const zip = new JSZip();
     for (const region of processed.regions) {
-      const xml = buildGarminGpxXml(region, settings.shapingPoints);
+      const xml = buildGarminGpxXml(region, settings.shapingPoints, settings.calculationMode);
       const fname = getOutputFilename(region);
       const safeName = fname.toLowerCase().endsWith('.gpx') ? fname : `${fname}.gpx`;
       zip.file(safeName, xml);
@@ -176,7 +178,7 @@ export const GarminGpxStudio: React.FC = () => {
           </span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-3 text-xs">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-6 gap-3 text-xs">
           {/* Export Mode */}
           <div>
             <label className="block font-bold text-gray-600 dark:text-gray-400 mb-1">Export Mode</label>
@@ -187,6 +189,19 @@ export const GarminGpxStudio: React.FC = () => {
             >
               <option value="split">Merge &amp; Split by Country / Region</option>
               <option value="merged">Single Merged GPX</option>
+            </select>
+          </div>
+
+          {/* Navigation Mode */}
+          <div>
+            <label className="block font-bold text-gray-600 dark:text-gray-400 mb-1">Navigation Mode</label>
+            <select
+              value={settings.calculationMode}
+              onChange={(e) => setSettings({ ...settings, calculationMode: e.target.value as 'Direct' | 'FasterTime' })}
+              className="w-full px-2.5 py-1.5 rounded-lg border border-gray-200 dark:border-slate-700 bg-gray-50 dark:bg-slate-800 text-gray-900 dark:text-white font-semibold"
+            >
+              <option value="Direct">Direct (Off-Road / Desert)</option>
+              <option value="FasterTime">FasterTime (On-Road)</option>
             </select>
           </div>
 
@@ -518,7 +533,7 @@ export const GarminGpxStudio: React.FC = () => {
                 Regional Export Summary ({processed.regions.length} Output File{processed.regions.length > 1 ? 's' : ''})
               </h3>
               <p className="text-xs text-gray-500">
-                Total: {processed.allRoutes.length} Routes (≤{settings.maxPointsPerRoute} pts) · {processed.allWaypoints.length} Waypoints · {processed.totalDuplicatesRemoved} Duplicates Removed
+                Total: {processed.allRoutes.length} Routes (≤{settings.maxPointsPerRoute} pts, ≤{settings.maxRoutesPerFile}/file) · {processed.allWaypoints.length} Waypoints · {processed.totalDuplicatesRemoved} Duplicates Removed
               </p>
             </div>
             <button
@@ -528,6 +543,13 @@ export const GarminGpxStudio: React.FC = () => {
             >
               <Archive size={14} /> Download All (ZIP)
             </button>
+          </div>
+
+          <div className="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+            <Navigation size={14} className="text-amber-600 flex-shrink-0" />
+            <span>
+              On your DriveSmart 76, set <b>Settings &gt; Navigation &gt; Calculation Mode</b> to <b>Off Road</b> before starting a desert trip.
+            </span>
           </div>
 
           <div className="overflow-x-auto">

@@ -47,6 +47,8 @@ export interface GarminStudioSettings {
   maxPointsPerRoute: number;
   deduplicate: boolean;
   shapingPoints: boolean;
+  calculationMode: 'Direct' | 'FasterTime';
+  maxRoutesPerFile: number;
 }
 
 export interface RegionBoundingBox {
@@ -499,7 +501,7 @@ export function processGarminGpxFiles(
 
   // Sort regions: Qatar, Algeria, Kazakhstan first, then others
   const order = ['Qatar', 'Algeria', 'Kazakhstan', 'UAE', 'Saudi_Arabia', 'Uzbekistan'];
-  const regions = Array.from(regionMap.values()).sort((a, b) => {
+  const baseRegions = Array.from(regionMap.values()).sort((a, b) => {
     const ia = order.indexOf(a.regionKey);
     const ib = order.indexOf(b.regionKey);
     if (ia !== -1 && ib !== -1) return ia - ib;
@@ -507,6 +509,30 @@ export function processGarminGpxFiles(
     if (ib !== -1) return 1;
     return a.label.localeCompare(b.label);
   });
+
+  // Cap each exported .gpx file at maxRoutesPerFile (default 20 for DriveSmart 76 Trip Planner)
+  const maxRoutes = Math.max(1, settings.maxRoutesPerFile || 20);
+  const regions: RegionOutput[] = [];
+  for (const reg of baseRegions) {
+    if (reg.routes.length <= maxRoutes) {
+      regions.push(reg);
+    } else {
+      const totalParts = Math.ceil(reg.routes.length / maxRoutes);
+      for (let p = 0; p < totalParts; p++) {
+        const partNum = p + 1;
+        const partRoutes = reg.routes.slice(p * maxRoutes, (p + 1) * maxRoutes);
+        regions.push({
+          regionKey: `${reg.regionKey}_Part${partNum}`,
+          label: `${reg.label} (Part ${partNum}/${totalParts})`,
+          color: reg.color,
+          defaultFilename: `${settings.filenamePrefix}${reg.regionKey}_Part${partNum}.gpx`,
+          routes: partRoutes,
+          waypoints: p === 0 ? reg.waypoints : [],
+          duplicatesRemoved: p === 0 ? reg.duplicatesRemoved : 0,
+        });
+      }
+    }
+  }
 
   return {
     regions,
@@ -527,18 +553,29 @@ function escapeXml(str: string): string {
     .replace(/'/g, '&apos;');
 }
 
-export function buildGarminGpxXml(region: RegionOutput, shapingPoints: boolean): string {
+export function buildGarminGpxXml(
+  region: RegionOutput,
+  shapingPoints: boolean,
+  calculationMode: 'Direct' | 'FasterTime' = 'Direct'
+): string {
   const lines: string[] = [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<gpx version="1.1" creator="HBTrack Garmin DriveSmart76 Studio"',
-    '  xmlns="http://www.topografix.com/GPX/1/1"',
-    '  xmlns:gpxx="http://www.garmin.com/xmlschemas/GpxExtensions/v3"',
-    '  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"',
-    '  xsi:schemaLocation="http://www.topografix.com/GPX/1/1 http://www.topografix.com/GPX/1/1/gpx.xsd http://www.garmin.com/xmlschemas/GpxExtensions/v3 http://www8.garmin.com/xmlschemas/GpxExtensionsv3.xsd">',
-    `  <metadata><name>${escapeXml(region.label)}</name><time>${new Date().toISOString()}</time></metadata>`,
+    '<?xml version="1.0" encoding="UTF-8" standalone="no" ?>',
+    '<gpx xmlns="http://www.topografix.com/GPX/1/1"',
+    '     xmlns:gpxx="http://www.garmin.com/xmlschemas/GpxExtensions/v3"',
+    '     xmlns:trp="http://www.garmin.com/xmlschemas/TripExtensions/v1"',
+    '     xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"',
+    '     creator="Garmin Desktop App"',
+    '     version="1.1"',
+    '     xsi:schemaLocation="http://www.topografix.com/GPX/1/1 http://www.topografix.com/GPX/1/1/gpx.xsd http://www.garmin.com/xmlschemas/GpxExtensions/v3 http://www8.garmin.com/xmlschemas/GpxExtensionsv3.xsd http://www.garmin.com/xmlschemas/TripExtensions/v1 http://www8.garmin.com/xmlschemas/TripExtensionsv1.xsd">',
+    '  <metadata>',
+    '    <link href="http://www.garmin.com">',
+    '      <text>Garmin International</text>',
+    '    </link>',
+    `    <time>${new Date().toISOString()}</time>`,
+    '  </metadata>',
   ];
 
-  // Waypoints
+  // Waypoints (Appear in Where To? > Saved)
   for (const wp of region.waypoints) {
     lines.push(`  <wpt lat="${wp.lat.toFixed(6)}" lon="${wp.lon.toFixed(6)}">`);
     if (wp.ele !== undefined) lines.push(`    <ele>${wp.ele}</ele>`);
@@ -546,33 +583,63 @@ export function buildGarminGpxXml(region: RegionOutput, shapingPoints: boolean):
     lines.push(`    <name>${escapeXml(wp.name)}</name>`);
     if (wp.cmt) lines.push(`    <cmt>${escapeXml(wp.cmt)}</cmt>`);
     if (wp.desc) lines.push(`    <desc>${escapeXml(wp.desc)}</desc>`);
-    if (wp.sym) lines.push(`    <sym>${escapeXml(wp.sym)}</sym>`);
+    lines.push(`    <sym>${escapeXml(wp.sym || 'Flag, Blue')}</sym>`);
+    lines.push('    <extensions>');
+    lines.push('      <gpxx:WaypointExtension>');
+    lines.push('        <gpxx:DisplayMode>SymbolAndName</gpxx:DisplayMode>');
     if (wp.categories && wp.categories.length > 0) {
-      lines.push('    <extensions><gpxx:WaypointExtension><gpxx:Categories>');
+      lines.push('        <gpxx:Categories>');
       for (const cat of wp.categories) {
-        lines.push(`      <gpxx:Category>${escapeXml(cat)}</gpxx:Category>`);
+        lines.push(`          <gpxx:Category>${escapeXml(cat)}</gpxx:Category>`);
       }
-      lines.push('    </gpxx:Categories></gpxx:WaypointExtension></extensions>');
+      lines.push('        </gpxx:Categories>');
     }
+    lines.push('      </gpxx:WaypointExtension>');
+    lines.push('    </extensions>');
     lines.push('  </wpt>');
   }
 
-  // Routes (converted from tracks & routes, simplified to <= maxPoints)
+  // Routes (Appear in Apps > Trip Planner > Menu > Import)
   for (const rte of region.routes) {
     lines.push('  <rte>');
     lines.push(`    <name>${escapeXml(rte.name)}</name>`);
+    lines.push('    <extensions>');
+    lines.push('      <gpxx:RouteExtension>');
+    lines.push('        <gpxx:IsAutoNamed>false</gpxx:IsAutoNamed>');
+    lines.push('        <gpxx:DisplayColor>Magenta</gpxx:DisplayColor>');
+    lines.push('      </gpxx:RouteExtension>');
+    lines.push('    </extensions>');
+
     const pts = rte.simplifiedPoints;
     pts.forEach((pt, idx) => {
-      const isIntermediate = idx > 0 && idx < pts.length - 1;
+      const isFirst = idx === 0;
+      const isLast = idx === pts.length - 1;
+      const isEndpoint = isFirst || isLast;
+      const ptName = pt.name && /[\p{L}\p{N}]/u.test(pt.name)
+        ? pt.name.trim()
+        : isFirst
+          ? 'Start'
+          : isLast
+            ? 'End'
+            : `Via${String(idx).padStart(2, '0')}`;
+
       lines.push(`    <rtept lat="${pt.lat.toFixed(6)}" lon="${pt.lon.toFixed(6)}">`);
       if (pt.ele !== undefined) lines.push(`      <ele>${pt.ele}</ele>`);
       if (pt.time) lines.push(`      <time>${escapeXml(pt.time)}</time>`);
-      if (pt.name) lines.push(`      <name>${escapeXml(pt.name)}</name>`);
-      if (shapingPoints && isIntermediate) {
-        lines.push(
-          '      <extensions><gpxx:RoutePointExtension><gpxx:Subclass>000000000000FFFFFFFFFFFFFFFFFFFFFFFF</gpxx:Subclass></gpxx:RoutePointExtension></extensions>'
-        );
+      lines.push(`      <name>${escapeXml(ptName)}</name>`);
+      lines.push('      <sym>Waypoint</sym>');
+      lines.push('      <extensions>');
+      if (isEndpoint || !shapingPoints) {
+        lines.push('        <trp:ViaPoint>');
+        lines.push(`          <trp:CalculationMode>${calculationMode}</trp:CalculationMode>`);
+        lines.push('        </trp:ViaPoint>');
+      } else {
+        lines.push('        <trp:ShapingPoint />');
       }
+      lines.push('        <gpxx:RoutePointExtension>');
+      lines.push('          <gpxx:Subclass>000000000000FFFFFFFFFFFFFFFFFFFFFFFF</gpxx:Subclass>');
+      lines.push('        </gpxx:RoutePointExtension>');
+      lines.push('      </extensions>');
       lines.push('    </rtept>');
     });
     lines.push('  </rte>');

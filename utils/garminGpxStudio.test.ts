@@ -14,6 +14,8 @@ const DEFAULT_SETTINGS: GarminStudioSettings = {
   maxPointsPerRoute: 28,
   deduplicate: true,
   shapingPoints: true,
+  calculationMode: 'Direct',
+  maxRoutesPerFile: 20,
 };
 
 describe('Garmin DriveSmart 76 GPX Studio', () => {
@@ -79,10 +81,42 @@ describe('Garmin DriveSmart 76 GPX Studio', () => {
     expect(kz.routes).toHaveLength(1);
     expect(kz.routes[0].name).toBe('Patrol_KZ (Route)');
 
-    const kzXml = buildGarminGpxXml(kz, true);
+    const kzXml = buildGarminGpxXml(kz, true, 'Direct');
+    expect(kzXml).toContain('creator="Garmin Desktop App"');
+    expect(kzXml).toContain('xmlns:trp="http://www.garmin.com/xmlschemas/TripExtensions/v1"');
+    expect(kzXml).toContain('<gpxx:RouteExtension>');
+    expect(kzXml).toContain('<trp:ViaPoint>');
+    expect(kzXml).toContain('<trp:CalculationMode>Direct</trp:CalculationMode>');
+    expect(kzXml).toContain('<trp:ShapingPoint />');
     expect(kzXml).toContain('<gpxx:RoutePointExtension>');
 
-    const qatarXml = buildGarminGpxXml(qatar, true);
+    const kzOnRoadXml = buildGarminGpxXml(kz, true, 'FasterTime');
+    expect(kzOnRoadXml).toContain('<trp:CalculationMode>FasterTime</trp:CalculationMode>');
+
+    const qatarXml = buildGarminGpxXml(qatar, true, 'Direct');
     expect(qatarXml).toContain('<gpxx:Category>Camp</gpxx:Category>');
+  });
+
+  it('caps each exported file at 20 routes max and numbers overflow parts', () => {
+    const routes = Array.from({ length: 45 }, (_, i) => ({
+      name: `Route_${i + 1}`,
+      points: [
+        { lat: 28.0 + i * 0.01, lon: 2.0 },
+        { lat: 28.05 + i * 0.01, lon: 2.05 },
+      ],
+    }));
+    const result = processGarminGpxFiles(
+      [{ id: 'f1', fileName: 'algeria.gpx', tracks: [], routes, waypoints: [] }],
+      DEFAULT_SETTINGS
+    );
+    expect(result.regions).toHaveLength(3);
+    expect(result.regions.map((r) => r.defaultFilename)).toEqual([
+      'DriveSmart76_Algeria_Part1.gpx',
+      'DriveSmart76_Algeria_Part2.gpx',
+      'DriveSmart76_Algeria_Part3.gpx',
+    ]);
+    expect(result.regions[0].routes).toHaveLength(20);
+    expect(result.regions[1].routes).toHaveLength(20);
+    expect(result.regions[2].routes).toHaveLength(5);
   });
 });
