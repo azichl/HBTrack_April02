@@ -48,6 +48,7 @@ import { Editable } from '../../src/components/report/Editable';
 import { MapLabelsOverlay } from '../../src/components/report/MapLabelsOverlay';
 import { MapLabel, ReportLegendItem, SectionId, DEFAULT_MAP_ELEMENTS, MapElements } from '../../src/types/report';
 import { loadReportConfigForId, saveReportConfigForId } from '../../utils/reportPerIdConfig';
+import { SmoothCtrlZoom } from '../../src/components/map/SmoothCtrlZoom';
 import { TrackPathSettings, DEFAULT_TRACK_SETTINGS } from '../../src/types/track';
 import { useReportFixes } from '../../src/features/report-track/useReportFixes';
 import { TrackOverlay, leafletAdapter } from '../../src/features/report-track/TrackOverlay';
@@ -6948,6 +6949,10 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
                       key={`report-map-${mapDisplayMode}`}
                       center={mapCenter}
                       zoom={mapZoom}
+                      zoomSnap={0.1}
+                      zoomDelta={0.25}
+                      wheelPxPerZoomLevel={240}
+                      wheelDebounceTime={40}
                       zoomAnimation={false}
                       scrollWheelZoom={true}
                       dragging={true}
@@ -6959,6 +6964,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
                       className={`w-full h-full ${isMeasuring ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'}`}
                       style={{ direction: 'ltr', width: '100%', height: '100%' }}
                     >
+                      <SmoothCtrlZoom ctrlStep={0.15} />
                       <MapInstanceBinder onMapInstance={setMapInstance} />
                       <MapGraticuleListener onUpdate={setGraticuleData} />
 

@@ -15,6 +15,7 @@ import { fetchLSTData } from '../utils/weatherService';
 import { getHistoricalPositions } from '../services/firestoreService';
 import { fetchAllLayers } from '../services/qgisLayerService';
 import { HistoryTrackLayer } from '../src/components/map/HistoryTrackLayer';
+import { SmoothCtrlZoom } from '../src/components/map/SmoothCtrlZoom';
 import { orderLine } from '../src/features/track-order/orderLine';
 import { normalizeFixes, isChronological, diagnoseOrder, popupTimes, parseUtc, type TimedFix } from '../src/features/track-order/fixTime';
 import { normalizeHistoryFixes } from '../src/features/track-order/useHistoryFixes';
@@ -2689,12 +2690,17 @@ const LiveTrackingInner = () => {
             center={sharedMapCenter} 
             zoom={sharedMapZoom} 
             minZoom={3}
+            zoomSnap={0.1}
+            zoomDelta={0.25}
+            wheelPxPerZoomLevel={240}
+            wheelDebounceTime={40}
             maxBounds={[[-90, -180], [90, 180]]}
             preferCanvas={true}
             className={`w-full h-full z-0 ${isMeasuring ? 'cursor-crosshair' : ''}`}
             style={{ height: '100%', width: '100%' }}
             zoomControl={false}
         >
+            <SmoothCtrlZoom ctrlStep={0.15} />
             <MapController selectedPos={flyToPos} customFlyTo={customFlyTo} />
             <MapResizeHandler viewMode={viewMode} />
             
