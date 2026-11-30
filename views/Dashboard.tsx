@@ -1,17 +1,29 @@
 import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { KPICard } from '../components/KPICard';
-import { Radio, AlertTriangle, Battery, Navigation, Activity, Satellite, Clock, ShieldAlert, Zap, Maximize, Minimize, Filter, Calendar, Search, Check, X, ChevronDown, SlidersHorizontal, Layers, Percent, FileText } from 'lucide-react';
+import { Radio, AlertTriangle, Battery, Activity, ShieldAlert, Maximize, Minimize, Filter, Search, Check, X, ChevronDown, SlidersHorizontal, Percent, FileText, MapPin, Tent, ArrowRight, Globe } from 'lucide-react';
 import { HoubaraIcon } from '../components/HoubaraIcon';
 import { useAppStore } from '../store/appStore';
+import { FIXED_FIELD_CAMPS } from '../constants';
+import { MapContainer, TileLayer, CircleMarker, Tooltip as LeafletTooltip, useMap } from 'react-leaflet';
 import { 
   AreaChart, Area, 
   BarChart, Bar, 
   PieChart, Pie, Cell, 
-  RadarChart, PolarGrid, PolarAngleAxis, PolarRadiusAxis, Radar,
-  XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer, Legend 
+  RadarChart, PolarGrid, PolarAngleAxis, Radar,
+  XAxis, YAxis, CartesianGrid, Tooltip as RechartsTooltip, ResponsiveContainer
 } from 'recharts';
-import { formatDateTime, formatBattery, getYearMonthKey, getCurrentYearMonthKey, getSystemTimeZone, findBirdForTransmitter, isBirdLinkedToTransmitter } from '../utils/formatting';
+import { formatDateTime, formatBattery, getYearMonthKey, getCurrentYearMonthKey, getSystemTimeZone, findBirdForTransmitter, isBirdLinkedToTransmitter, isValidCoordinate } from '../utils/formatting';
 import { calculateNormalAccuracy, calculateStaticTestAccuracy } from '../utils/accuracyCalculator';
+
+const DashboardMapSync: React.FC<{ triggerKey: string | boolean }> = ({ triggerKey }) => {
+  const map = useMap();
+  useEffect(() => {
+    const t = setTimeout(() => {
+      map.invalidateSize();
+    }, 150);
+    return () => clearTimeout(t);
+  }, [map, triggerKey]);
+  return null;
+};
 
 const renderCustomizedLabel = (props: any) => {
   const { cx, cy, midAngle, innerRadius, outerRadius, value, name, x, y } = props;
@@ -55,9 +67,25 @@ const renderCustomizedLabel = (props: any) => {
 };
 
 export const Dashboard = () => {
-  const { transmitters, birds, alerts, positions, timeZone, setActiveTab, lastIngestTime } = useAppStore();
+  const {
+    transmitters,
+    birds,
+    alerts,
+    positions,
+    garminTracks,
+    timeZone,
+    setActiveTab,
+    setDatabaseActiveTab,
+    lastIngestTime,
+    resolveAlert,
+    resolveAllAlerts,
+    setSharedMapCenter,
+    setSharedMapZoom,
+    setSelectedTransmitterIds
+  } = useAppStore();
   const containerRef = useRef<HTMLDivElement>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fleetStatusFilter, setFleetStatusFilter] = useState<string>('All');
 
   useEffect(() => {
     const handleFSChange = () => {
@@ -193,16 +221,17 @@ export const Dashboard = () => {
     );
   };
 
-  // 3. Generate Battery Health Data (Bar Chart)
-  const batteryData = useMemo(() => {
+  // 3. Battery Health Stats across deployed transmitters
+  const batteryStats = useMemo(() => {
     let critical = 0; // < 3.6V
-    let low = 0;      // 3.6 - 3.7V
+    let low = 0;      // 3.6 - 3.79V
     let healthy = 0;  // >= 3.8V
     let unknown = 0;
 
     transmitters.forEach(t => {
-      if (t.status !== 'active') return;
-      if (!t.battery_voltage) {
+      const s = (t.derived_status || t.status || '').toLowerCase();
+      if (s === 'dead' || s === 'inactive') return;
+      if (!t.battery_voltage || t.battery_voltage <= 0) {
         unknown++;
       } else if (t.battery_voltage < 3.6) {
         critical++;
@@ -213,12 +242,24 @@ export const Dashboard = () => {
       }
     });
 
-    return [
-      { name: 'Critical (<3.6V)', count: critical, color: '#ef4444' },
-      { name: 'Low (3.6-3.7V)', count: low, color: '#f59e0b' },
-      { name: 'Healthy (≥3.8V)', count: healthy, color: '#10b981' }
-    ].filter(d => d.count > 0);
+    const knownTotal = critical + low + healthy;
+    const healthyPct = knownTotal > 0 ? Math.round((healthy / knownTotal) * 100) : 100;
+    const lowPct = knownTotal > 0 ? Math.round((low / knownTotal) * 100) : 0;
+    const criticalPct = knownTotal > 0 ? Math.max(0, 100 - healthyPct - lowPct) : 0;
+
+    return {
+      critical,
+      low,
+      healthy,
+      unknown,
+      knownTotal,
+      healthyPct,
+      lowPct,
+      criticalPct
+    };
   }, [transmitters]);
+
+  const total7dFixes = useMemo(() => chartData.reduce((sum, d) => sum + d.fixes, 0), [chartData]);
 
   // Dynamic counts
   const activeBirdsCount = useMemo(() => {
@@ -340,13 +381,105 @@ export const Dashboard = () => {
     ].filter(d => d.value > 0);
   }, [activeLiveTransmitters]);
 
-  // Fleet Overview (Top 5 recent)
-  const recentFleet = useMemo(() => {
-    return [...transmitters]
-        .filter(t => t.last_fix)
-        .sort((a, b) => new Date(b.last_fix).getTime() - new Date(a.last_fix).getTime())
-        .slice(0, 5);
-  }, [transmitters]);
+  // Latest valid coordinates per transmitter for map preview & quick locate
+  const latestCoordsByTx = useMemo(() => {
+    const map = new Map<string, { lat: number; lon: number; ts: number }>();
+    positions.forEach((p: any) => {
+      const pid = String(p.transmitter_id || p.platformId || p.platform_id || '').trim();
+      if (!pid) return;
+      const lat = Number(p.lat ?? p.latitude);
+      const lon = Number(p.lon ?? p.longitude);
+      if (!isValidCoordinate(lat, lon)) return;
+      const ts = new Date(p.timestamp).getTime() || 0;
+      const existing = map.get(pid);
+      if (!existing || ts >= existing.ts) {
+        map.set(pid, { lat, lon, ts });
+      }
+    });
+    transmitters.forEach((t: any) => {
+      const pid = String(t.platform_id || '').trim();
+      if (!pid || map.has(pid)) return;
+      const lat = Number(t.lat ?? t.latitude);
+      const lon = Number(t.lon ?? t.longitude);
+      if (isValidCoordinate(lat, lon)) {
+        map.set(pid, { lat, lon, ts: t.last_fix ? new Date(t.last_fix).getTime() : 0 });
+      }
+    });
+    return map;
+  }, [positions, transmitters]);
+
+  const mapPreviewMarkers = useMemo(() => {
+    return activeLiveTransmitters
+      .map(t => {
+        const pid = String(t.platform_id || '').trim();
+        const coords = latestCoordsByTx.get(pid);
+        if (!coords) return null;
+        const st = normalizeStatus(t.derived_status || t.status);
+        let color = '#10b981';
+        if (st === 'Static test') color = '#eab308';
+        else if (st === 'Potential Mortality') color = '#f97316';
+        else if (st === 'Inactive') color = '#0f172a';
+        else if (st === 'Dead') color = '#dc2626';
+        return { pid, status: st, color, lat: coords.lat, lon: coords.lon };
+      })
+      .filter((x): x is { pid: string; status: string; color: string; lat: number; lon: number } => Boolean(x));
+  }, [activeLiveTransmitters, latestCoordsByTx]);
+
+  // Fleet Overview (filtered by selected status pill, top 6 recent)
+  const filteredRecentFleet = useMemo(() => {
+    return [...activeLiveTransmitters]
+      .filter(t => t.last_fix)
+      .filter(t => fleetStatusFilter === 'All' || normalizeStatus(t.derived_status || t.status) === fleetStatusFilter)
+      .sort((a, b) => new Date(b.last_fix).getTime() - new Date(a.last_fix).getTime())
+      .slice(0, 6);
+  }, [activeLiveTransmitters, fleetStatusFilter]);
+
+  const sortedDashboardAlerts = useMemo(() => {
+    return [...systemAlerts].sort((a, b) => {
+      if (a.status === 'active' && b.status !== 'active') return -1;
+      if (a.status !== 'active' && b.status === 'active') return 1;
+      return new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime();
+    });
+  }, [systemAlerts]);
+
+  const flyToMapLocation = (lat: number, lon: number, zoom = 11, txIds?: string[]) => {
+    setSharedMapCenter([lat, lon]);
+    setSharedMapZoom(zoom);
+    if (txIds && txIds.length > 0) {
+      setSelectedTransmitterIds(txIds);
+    }
+    setActiveTab('Live Tracking');
+  };
+
+  const openTransmitterOnMap = (platformId: string) => {
+    const pid = String(platformId || '').trim();
+    const coords = latestCoordsByTx.get(pid);
+    if (coords) {
+      flyToMapLocation(coords.lat, coords.lon, 12, [pid]);
+    } else {
+      setSelectedTransmitterIds([pid]);
+      setActiveTab('Live Tracking');
+    }
+  };
+
+  const openTransmitterReport = (platformId: string) => {
+    setSelectedTransmitterIds([String(platformId)]);
+    setActiveTab('Reports');
+  };
+
+  const openTransmittersDatabase = () => {
+    setDatabaseActiveTab('Transmitters');
+    setActiveTab('Database');
+  };
+
+  const formatShortAgo = (ts?: string) => {
+    if (!ts) return '—';
+    const diffSec = Math.max(0, Math.floor((Date.now() - new Date(ts).getTime()) / 1000));
+    if (diffSec < 60) return `${diffSec}s ago`;
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+    return `${Math.floor(diffSec / 86400)}d ago`;
+  };
 
   const isMobileScreen = typeof window !== 'undefined' ? window.innerWidth < 768 : false;
 
@@ -495,137 +628,294 @@ export const Dashboard = () => {
         </div>
       </div>
 
-      {/* Top Level KPIs */}
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 md:gap-6">
-        
-        {/* Transmitters Network Status Card */}
-        <div className="col-span-1 md:col-span-2 xl:col-span-2 bg-gradient-to-br from-slate-50 via-white to-slate-50/50 dark:from-slate-800 dark:via-slate-800 dark:to-slate-850 p-6 rounded-2xl border border-slate-200/80 dark:border-slate-700 shadow-md relative overflow-hidden group flex flex-col justify-between">
-          <div className="absolute -top-4 -right-4 p-6 opacity-5 group-hover:opacity-15 transition-opacity pointer-events-none">
-            <Radio size={140} className="text-brand-600 dark:text-brand-400" />
+      {/* Top Level KPIs (Enhanced Design 1) */}
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4">
+        {/* 1. Active Transmitters */}
+        <button
+          type="button"
+          onClick={openTransmittersDatabase}
+          className="text-left bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-700 shadow-sm hover:shadow-md hover:border-brand-300 dark:hover:border-brand-700 transition-all relative overflow-hidden group flex flex-col justify-between"
+        >
+          <div className="flex items-center justify-between w-full mb-1">
+            <span className="text-xs font-bold text-slate-500 dark:text-slate-400">Active Transmitters</span>
+            <span className="text-[11px] font-extrabold px-2.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300 border border-emerald-100 dark:border-emerald-800/40">
+              {activeLiveTransmitters.length > 0 ? Math.round(((allStatuses['Active'] || 0) / activeLiveTransmitters.length) * 100) : 0}% Live
+            </span>
           </div>
+          <div className="flex items-baseline gap-2 my-1">
+            <h3 className="text-3xl font-black text-gray-900 dark:text-white leading-none">{allStatuses['Active'] || 0}</h3>
+            <span className="text-sm font-semibold text-slate-400 dark:text-slate-500">/ {activeLiveTransmitters.length} units</span>
+          </div>
+          <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 bg-slate-100/80 dark:bg-slate-700/60 w-fit px-2.5 py-1 rounded-lg mt-1">
+            {allStatuses['Static test'] || 0} Static Test · {allStatuses['Potential Mortality'] || 0} Mortality
+          </div>
+        </button>
 
-          {/* Card Header */}
-          <div className="flex items-center justify-between w-full z-10 mb-2">
-            <div className="flex items-center gap-2.5">
-              <div className="p-2 bg-brand-50 dark:bg-brand-900/30 rounded-xl border border-brand-100 dark:border-brand-800/50">
-                <Radio size={20} className="text-brand-600 dark:text-brand-400" />
-              </div>
-              <div>
-                <h3 className="text-base font-bold text-gray-900 dark:text-white leading-tight">Transmitters Status Breakdown</h3>
-                <p className="text-xs text-gray-500 dark:text-gray-400">Real-time health & operational status of deployed PTTs</p>
-              </div>
+        {/* 2. Birds Tracked (Preserving Custom Houbara Icon) */}
+        <button
+          type="button"
+          onClick={() => setActiveTab('Live Tracking')}
+          className="text-left bg-gradient-to-br from-brand-50 to-white dark:from-slate-800 dark:to-slate-800 p-5 rounded-2xl border border-brand-200/80 dark:border-slate-700 shadow-sm hover:shadow-md hover:border-brand-400 transition-all relative overflow-hidden group flex flex-col justify-between"
+        >
+          <div className="absolute -top-1 -right-1 p-2 opacity-10 group-hover:opacity-20 transition-opacity pointer-events-none">
+            <HoubaraIcon size={82} color="#b79355" />
+          </div>
+          <div className="relative z-10 flex items-center gap-3.5">
+            <div className="w-12 h-12 rounded-xl bg-brand-100/70 dark:bg-brand-900/30 border border-brand-200 dark:border-brand-800/50 flex items-center justify-center flex-shrink-0">
+              <HoubaraIcon size={38} color="currentColor" className="text-brand-700 dark:text-brand-400 flex-shrink-0" />
             </div>
-            
-            <div className="flex items-center gap-2 bg-slate-100 dark:bg-slate-700/80 px-3.5 py-1.5 rounded-full border border-slate-200 dark:border-slate-600">
-              <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">Total:</span>
-              <strong className="text-slate-900 dark:text-white font-bold text-sm">{activeLiveTransmitters.length}</strong>
+            <div>
+              <p className="text-xs font-bold text-brand-700 dark:text-brand-400 leading-tight">Birds Tracked</p>
+              <h3 className="text-3xl font-black text-gray-900 dark:text-white leading-tight mt-0.5">{activeBirdsCount}</h3>
             </div>
           </div>
-          
-          {/* Main Donut Chart Container */}
-          <div className="h-[280px] w-full z-10 my-1 relative flex items-center justify-center">
-             {transmitterStatusData.length > 0 ? (
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie 
-                    data={transmitterStatusData} 
-                    cx="50%" 
-                    cy="50%" 
-                    innerRadius={65} 
-                    outerRadius={110} 
-                    paddingAngle={3} 
-                    dataKey="value" 
-                    stroke="#ffffff"
-                    strokeWidth={2}
-                    labelLine={{ stroke: '#9ca3af', strokeWidth: 1.5 }}
-                    label={renderCustomizedLabel}
-                    animationDuration={1200}
-                  >
-                    {transmitterStatusData.map((entry, index) => (
-                      <Cell key={`cell-${index}`} fill={entry.color} />
-                    ))}
-                  </Pie>
-                  {/* Center Donut Label */}
-                  <text x="50%" y="46%" textAnchor="middle" dominantBaseline="middle" className="fill-gray-900 dark:fill-white font-black text-2xl">
-                    {activeLiveTransmitters.length}
-                  </text>
-                  <text x="50%" y="57%" textAnchor="middle" dominantBaseline="middle" className="fill-gray-400 dark:fill-gray-500 font-bold text-[10px] uppercase tracking-wider">
-                    Units
-                  </text>
-                  <RechartsTooltip 
-                    contentStyle={{ fontSize: '12px', padding: '6px 12px', borderRadius: '8px', backgroundColor: 'rgba(15, 23, 42, 0.95)', border: '1px solid #334155', color: '#fff', boxShadow: '0 10px 15px -3px rgba(0,0,0,0.3)' }} 
-                    itemStyle={{ color: '#fff', fontWeight: 600 }} 
-                  />
-                </PieChart>
-              </ResponsiveContainer>
-            ) : null}
+          <div className="relative z-10 flex items-center gap-2 text-[11px] font-semibold text-brand-700 dark:text-brand-300 bg-brand-100/60 dark:bg-slate-700 w-fit px-2.5 py-1 rounded-lg mt-2">
+            <span>{activeBirdsCount > 0 ? 'Fleet tracking active' : 'No birds registered'}</span>
           </div>
+        </button>
 
-          {/* Status Breakdown Pills - Adaptable Full-Width Grid */}
-          <div className="z-10 mt-2 pt-3 border-t border-slate-100 dark:border-slate-700/60 grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-2.5 w-full">
-            {transmitterStatusData.map((st) => (
-              <div 
-                key={st.name} 
-                className="flex items-center justify-between gap-1.5 bg-white dark:bg-slate-750 px-2.5 sm:px-3 py-1.5 rounded-xl border border-slate-200/80 dark:border-slate-700 shadow-2xs hover:shadow-xs transition-all w-full min-w-0"
-              >
-                <div className="flex items-center gap-1.5 min-w-0 truncate">
-                  <span className="w-2.5 h-2.5 rounded-full flex-shrink-0" style={{ backgroundColor: st.color }} />
-                  <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 truncate">{st.name}:</span>
-                </div>
-                <span className="text-xs font-black px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-700 text-slate-900 dark:text-white flex-shrink-0">
-                  {st.value}
-                </span>
-              </div>
-            ))}
+        {/* 3. 24h Fixes & Battery Health */}
+        <div className="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-700 shadow-sm flex flex-col justify-between">
+          <div className="flex items-center justify-between w-full mb-1">
+            <span className="text-xs font-bold text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
+              <Battery size={14} className="text-emerald-600 dark:text-emerald-400" />
+              24h Fixes &amp; Battery Health
+            </span>
+            <span className="text-[11px] font-extrabold text-emerald-600 dark:text-emerald-400">
+              {batteryStats.healthyPct}% ≥3.8V
+            </span>
+          </div>
+          <div className="flex items-baseline gap-1.5 my-1">
+            <h3 className="text-3xl font-black text-gray-900 dark:text-white leading-none">{fixesLast24h.toLocaleString()}</h3>
+            <span className="text-sm font-semibold text-slate-400 dark:text-slate-500">fixes</span>
+          </div>
+          <div className="flex items-center gap-2 mt-2">
+            <div className="flex-1 h-2 rounded-full bg-slate-100 dark:bg-slate-700 overflow-hidden flex">
+              <div className="h-full bg-emerald-500 transition-all" style={{ width: `${batteryStats.healthyPct}%` }} />
+              <div className="h-full bg-amber-500 transition-all" style={{ width: `${batteryStats.lowPct}%` }} />
+              <div className="h-full bg-red-500 transition-all" style={{ width: `${batteryStats.criticalPct}%` }} />
+            </div>
+            <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 whitespace-nowrap">
+              {batteryStats.low} Low · {batteryStats.critical} Crit
+            </span>
           </div>
         </div>
 
-        <div className="bg-gradient-to-br from-brand-50 to-white dark:from-slate-800 dark:to-slate-800 p-6 rounded-2xl border border-brand-100 dark:border-slate-700 shadow-sm relative overflow-hidden group flex flex-col justify-center">
-          <div className="absolute top-0 right-0 p-2 opacity-10 group-hover:opacity-20 transition-opacity">
-            <HoubaraIcon size={80} color="#b79355" />
+        {/* 4. Active Alerts */}
+        <button
+          type="button"
+          onClick={() => setActiveTab('Real-Time Alerts')}
+          className={`text-left bg-gradient-to-br ${criticalAlertsCount > 0 ? 'from-red-50 border-red-200 hover:border-red-300' : 'from-emerald-50 border-emerald-200 hover:border-emerald-300'} to-white dark:from-slate-800 dark:to-slate-800 p-5 rounded-2xl border dark:border-slate-700 shadow-sm hover:shadow-md transition-all relative overflow-hidden group flex flex-col justify-between`}
+        >
+          <div className="absolute top-0 right-0 p-3 opacity-10 group-hover:opacity-20 transition-opacity pointer-events-none">
+            <ShieldAlert size={76} className={criticalAlertsCount > 0 ? 'text-red-600' : 'text-emerald-600'} />
           </div>
-          <div className="relative z-10 flex flex-col justify-center gap-2">
-            <div className="flex items-center gap-3">
-                <HoubaraIcon size={40} color="currentColor" className="text-brand-700 dark:text-brand-400 flex-shrink-0" /> 
-                <div className="flex flex-col justify-center">
-                    <p className="text-sm font-semibold text-brand-700 dark:text-brand-400 leading-tight">Birds Tracked</p>
-                    <h3 className="text-4xl font-black text-gray-900 dark:text-white leading-tight mt-0.5">{activeBirdsCount}</h3>
-                </div>
-            </div>
-            <div className="flex items-center gap-2 text-xs font-medium text-brand-600 dark:text-brand-400 bg-brand-100/50 dark:bg-slate-700 w-fit px-2 py-1 rounded">
-              <span>{activeBirdsCount > 0 ? "Fleet tracking active" : "No birds registered"}</span>
-            </div>
-          </div>
-        </div>
-
-        <div className={`bg-gradient-to-br ${criticalAlertsCount > 0 ? 'from-red-50 border-red-200' : 'from-emerald-50 border-emerald-200'} to-white dark:from-slate-800 dark:to-slate-800 p-6 rounded-2xl border dark:border-slate-700 shadow-sm relative overflow-hidden group flex flex-col justify-center`}>
-          <div className="absolute top-0 right-0 p-4 opacity-10 group-hover:opacity-20 transition-opacity">
-            <ShieldAlert size={80} className={criticalAlertsCount > 0 ? "text-red-600" : "text-emerald-600"} />
-          </div>
-          <div className="relative z-10 flex flex-col justify-center gap-2">
-            <p className={`text-sm font-semibold flex items-center gap-2 ${criticalAlertsCount > 0 ? 'text-red-700 dark:text-red-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
-              <AlertTriangle size={16}/> Active Alerts
+          <div className="relative z-10 flex items-center justify-between w-full">
+            <p className={`text-xs font-bold flex items-center gap-1.5 ${criticalAlertsCount > 0 ? 'text-red-700 dark:text-red-400' : 'text-emerald-700 dark:text-emerald-400'}`}>
+              <AlertTriangle size={14} /> Active Alerts
             </p>
-            <h3 className="text-4xl font-black text-gray-900 dark:text-white">{activeAlertsCount}</h3>
-            <div className={`flex items-center gap-2 text-xs font-medium w-fit px-2 py-1 rounded ${criticalAlertsCount > 0 ? 'text-red-700 bg-red-100/50 dark:bg-slate-700 dark:text-red-400' : 'text-emerald-700 bg-emerald-100/50 dark:bg-slate-700 dark:text-emerald-400'}`}>
-              <span>{activeAlertsCount === 0 ? "System completely healthy" : `${criticalAlertsCount} critical alerts`}</span>
-            </div>
+            {activeAlertsCount > 0 && (
+              <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300">
+                Action Needed
+              </span>
+            )}
           </div>
-        </div>
+          <h3 className="relative z-10 text-3xl font-black text-gray-900 dark:text-white my-1">{activeAlertsCount}</h3>
+          <div className={`relative z-10 flex items-center gap-2 text-[11px] font-semibold w-fit px-2.5 py-1 rounded-lg ${criticalAlertsCount > 0 ? 'text-red-700 bg-red-100/60 dark:bg-slate-700 dark:text-red-300' : 'text-emerald-700 bg-emerald-100/60 dark:bg-slate-700 dark:text-emerald-300'}`}>
+            <span>{activeAlertsCount === 0 ? 'System completely healthy' : `${criticalAlertsCount} critical alerts`}</span>
+          </div>
+        </button>
       </div>
 
-      {/* Main Analytical Section */}
+      {/* Main Bento Grid */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
         
-        {/* Left Column - Large Charts */}
+        {/* Left Column - Map Preview, Status Breakdown, Ingestion Flow, Fix Accuracy */}
         <div className="xl:col-span-2 space-y-6">
-          
+
+          {/* Top Split: Live Regional Map Preview + Transmitters Status Breakdown */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            {/* Interactive Regional Map Preview */}
+            <div className="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-700 shadow-sm flex flex-col justify-between">
+              <div className="flex items-center justify-between mb-3">
+                <div>
+                  <h3 className="text-base font-bold text-gray-900 dark:text-white leading-tight flex items-center gap-2">
+                    <Globe size={16} className="text-brand-600 dark:text-brand-400" />
+                    Live Regional Map Preview
+                  </h3>
+                  <p className="text-xs text-gray-500 dark:text-gray-400">Field camps &amp; active Houbara positions</p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-800/40">
+                    {FIXED_FIELD_CAMPS.length} Camps
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('GIS Features')}
+                    className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200 dark:hover:bg-slate-600 transition-colors"
+                    title="Open Garmin GPX & GIS Features"
+                  >
+                    {garminTracks.length} GPX
+                  </button>
+                </div>
+              </div>
+
+              <div className="relative h-[240px] w-full rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 z-0">
+                <MapContainer
+                  center={[42.5, 65.5]}
+                  zoom={4}
+                  zoomControl={false}
+                  attributionControl={false}
+                  scrollWheelZoom={false}
+                  style={{ height: '100%', width: '100%' }}
+                >
+                  <DashboardMapSync triggerKey={isFullscreen} />
+                  <TileLayer url="https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}" />
+                  {FIXED_FIELD_CAMPS.map((camp) => (
+                    <CircleMarker
+                      key={camp.id}
+                      center={[camp.lat, camp.lon]}
+                      radius={6}
+                      pathOptions={{ color: '#ffffff', weight: 2, fillColor: '#16a34a', fillOpacity: 1 }}
+                      eventHandlers={{
+                        click: () => flyToMapLocation(camp.lat, camp.lon, 11)
+                      }}
+                    >
+                      <LeafletTooltip direction="top">{camp.nameEn || camp.name}</LeafletTooltip>
+                    </CircleMarker>
+                  ))}
+                  {mapPreviewMarkers.map((m) => (
+                    <CircleMarker
+                      key={m.pid}
+                      center={[m.lat, m.lon]}
+                      radius={4.5}
+                      pathOptions={{ color: '#ffffff', weight: 1.5, fillColor: m.color, fillOpacity: 0.95 }}
+                      eventHandlers={{
+                        click: () => openTransmitterOnMap(m.pid)
+                      }}
+                    >
+                      <LeafletTooltip direction="top">{m.pid} · {m.status}</LeafletTooltip>
+                    </CircleMarker>
+                  ))}
+                </MapContainer>
+
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('Live Tracking')}
+                  className="absolute bottom-3 left-3 z-[500] bg-white/95 hover:bg-white dark:bg-slate-900/95 dark:hover:bg-slate-900 text-slate-900 dark:text-white border border-slate-200 dark:border-slate-700 px-3 py-1.5 rounded-xl text-xs font-bold shadow-lg flex items-center gap-1.5 transition-all"
+                >
+                  <span>Open Full Live Map</span>
+                  <ArrowRight size={13} />
+                </button>
+              </div>
+            </div>
+
+            {/* Transmitters Status Breakdown */}
+            <div className="bg-gradient-to-br from-slate-50 via-white to-slate-50/50 dark:from-slate-800 dark:via-slate-800 dark:to-slate-850 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-700 shadow-sm relative overflow-hidden flex flex-col justify-between">
+              <div className="flex items-center justify-between w-full z-10 mb-1">
+                <div className="flex items-center gap-2">
+                  <div className="p-1.5 bg-brand-50 dark:bg-brand-900/30 rounded-lg border border-brand-100 dark:border-brand-800/50">
+                    <Radio size={17} className="text-brand-600 dark:text-brand-400" />
+                  </div>
+                  <div>
+                    <h3 className="text-base font-bold text-gray-900 dark:text-white leading-tight">Transmitters Status Breakdown</h3>
+                    <p className="text-xs text-gray-500 dark:text-gray-400">Click status to filter Fleet table</p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 bg-slate-100 dark:bg-slate-700/80 px-3 py-1 rounded-full border border-slate-200 dark:border-slate-600">
+                  <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">Total:</span>
+                  <strong className="text-slate-900 dark:text-white font-bold text-xs">{activeLiveTransmitters.length}</strong>
+                </div>
+              </div>
+
+              <div className="h-[190px] w-full z-10 relative flex items-center justify-center">
+                {transmitterStatusData.length > 0 ? (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <PieChart>
+                      <Pie
+                        data={transmitterStatusData}
+                        cx="50%"
+                        cy="50%"
+                        innerRadius={50}
+                        outerRadius={78}
+                        paddingAngle={3}
+                        dataKey="value"
+                        stroke="#ffffff"
+                        strokeWidth={2}
+                        animationDuration={1000}
+                      >
+                        {transmitterStatusData.map((entry, index) => (
+                          <Cell key={`cell-${index}`} fill={entry.color} />
+                        ))}
+                      </Pie>
+                      <text x="50%" y="46%" textAnchor="middle" dominantBaseline="middle" className="fill-gray-900 dark:fill-white font-black text-xl">
+                        {activeLiveTransmitters.length}
+                      </text>
+                      <text x="50%" y="59%" textAnchor="middle" dominantBaseline="middle" className="fill-gray-400 dark:fill-gray-500 font-bold text-[9px] uppercase tracking-wider">
+                        Units
+                      </text>
+                      <RechartsTooltip
+                        contentStyle={{ fontSize: '12px', padding: '6px 12px', borderRadius: '8px', backgroundColor: 'rgba(15, 23, 42, 0.95)', border: '1px solid #334155', color: '#fff' }}
+                        itemStyle={{ color: '#fff', fontWeight: 600 }}
+                      />
+                    </PieChart>
+                  </ResponsiveContainer>
+                ) : null}
+              </div>
+
+              <div className="z-10 pt-2 border-t border-slate-100 dark:border-slate-700/60 grid grid-cols-2 sm:grid-cols-3 gap-1.5 w-full">
+                {transmitterStatusData.map((st) => {
+                  const isActiveFilter = fleetStatusFilter === st.name;
+                  return (
+                    <button
+                      type="button"
+                      key={st.name}
+                      onClick={() => setFleetStatusFilter(prev => prev === st.name ? 'All' : st.name)}
+                      className={`flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-xl border transition-all w-full min-w-0 ${
+                        isActiveFilter
+                          ? 'bg-brand-50 dark:bg-brand-900/30 border-brand-400 ring-1 ring-brand-400'
+                          : 'bg-white dark:bg-slate-750 border-slate-200/80 dark:border-slate-700 hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="flex items-center gap-1.5 min-w-0 truncate">
+                        <span className="w-2 h-2 rounded-full flex-shrink-0" style={{ backgroundColor: st.color }} />
+                        <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300 truncate">{st.name}</span>
+                      </div>
+                      <span className="text-[11px] font-black px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-slate-900 dark:text-white flex-shrink-0">
+                        {st.value}
+                      </span>
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => setFleetStatusFilter('All')}
+                  className={`flex items-center justify-between gap-1 px-2.5 py-1.5 rounded-xl border transition-all w-full min-w-0 ${
+                    fleetStatusFilter === 'All'
+                      ? 'bg-brand-50 dark:bg-brand-900/30 border-brand-300 text-brand-800 dark:text-brand-200'
+                      : 'bg-slate-50 dark:bg-slate-800 border-slate-200/80 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <span className="text-[11px] font-bold">All</span>
+                  <span className="text-[11px] font-black">{activeLiveTransmitters.length}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
           {/* Advanced Area Chart for Data Volume */}
           <div className="bg-white dark:bg-slate-800 p-6 rounded-2xl border border-gray-100 dark:border-slate-700 shadow-sm relative">
-            <h3 className="text-lg font-bold text-gray-900 dark:text-white mb-1">Data Ingestion Flow</h3>
-            <p className="text-xs text-gray-500 dark:text-gray-400 mb-6">Argos message volume processed over the last 7 days</p>
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <h3 className="text-lg font-bold text-gray-900 dark:text-white">Data Ingestion Flow</h3>
+                <p className="text-xs text-gray-500 dark:text-gray-400">Argos message volume processed over the last 7 days</p>
+              </div>
+              <span className="text-xs font-extrabold px-3 py-1 rounded-full bg-brand-50 text-brand-700 dark:bg-brand-900/30 dark:text-brand-300 border border-brand-200 dark:border-brand-800/50">
+                {total7dFixes.toLocaleString()} Total Fixes
+              </span>
+            </div>
             
-            <div className="h-72 w-full">
+            <div className="h-56 w-full">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={chartData} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
                   <defs>
@@ -871,42 +1161,226 @@ export const Dashboard = () => {
           </div>
         </div>
 
-        {/* Right Column - Side Panels */}
+        {/* Right Column - Control & Triage Side Panels */}
         <div className="space-y-6">
           
-          {/* Recent Alerts Feed (Moved to Top) */}
-          <div className="bg-white dark:bg-slate-800 p-6 rounded-2xl border border-gray-100 dark:border-slate-700 shadow-sm flex flex-col h-[380px]">
-            <div className="flex justify-between items-center mb-4">
-               <div>
-                 <h3 className="text-lg font-bold text-gray-900 dark:text-white flex items-center gap-2">
-                   Live Alert Feed
-                 </h3>
-                 <p className="text-xs text-gray-500 dark:text-gray-400">Monitoring anomalies</p>
-               </div>
-               <button onClick={() => setActiveTab('Real-Time Alerts')} className="text-xs font-bold text-brand-600 hover:text-brand-700 bg-brand-50 hover:bg-brand-100 px-3 py-1.5 rounded-lg transition-colors shadow-sm dark:text-brand-400 dark:bg-brand-900/20 dark:hover:bg-brand-900/40">View All</button>
+          {/* Live Alert Command Feed (Inline Triage & Map Locate) */}
+          <div className="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-700 shadow-sm flex flex-col max-h-[380px]">
+            <div className="flex justify-between items-center mb-3 gap-2">
+              <div>
+                <h3 className="text-base font-bold text-gray-900 dark:text-white flex items-center gap-2">
+                  Live Alert Command Feed
+                </h3>
+                <p className="text-xs text-gray-500 dark:text-gray-400">Monitoring anomalies · inline triage</p>
+              </div>
+              <div className="flex items-center gap-1.5 flex-shrink-0">
+                {activeAlertsCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => resolveAllAlerts()}
+                    className="text-[11px] font-bold text-emerald-700 hover:text-emerald-800 bg-emerald-50 hover:bg-emerald-100 dark:text-emerald-300 dark:bg-emerald-900/30 dark:hover:bg-emerald-900/50 px-2.5 py-1.5 rounded-lg transition-colors"
+                    title="Resolve all active alerts"
+                  >
+                    Resolve All
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('Real-Time Alerts')}
+                  className="text-xs font-bold text-brand-700 hover:text-brand-800 bg-brand-50 hover:bg-brand-100 px-3 py-1.5 rounded-lg transition-colors dark:text-brand-300 dark:bg-brand-900/20 dark:hover:bg-brand-900/40"
+                >
+                  View All
+                </button>
+              </div>
             </div>
-            <div className="space-y-3 flex-1 overflow-y-auto pr-2 custom-scrollbar">
-              {systemAlerts.length > 0 ? systemAlerts.slice(0, 6).map((alert) => (
-                <div key={alert.id} className="group flex gap-3 items-start p-3.5 rounded-xl bg-gray-50/80 dark:bg-slate-700/50 hover:bg-white dark:hover:bg-slate-600 hover:shadow-md transition-all border border-transparent hover:border-gray-200 dark:hover:border-slate-500">
-                  <div className={`w-3 h-3 mt-1 rounded-full flex-shrink-0 shadow-sm ${
-                    alert.severity === 'critical' ? 'bg-red-500 shadow-red-500/40' : alert.severity === 'warning' ? 'bg-amber-500 shadow-amber-500/40' : 'bg-blue-400 shadow-blue-400/40'
-                  }`} />
-                  <div className="flex-1 min-w-0">
-                    <p className="text-sm font-bold text-gray-900 dark:text-gray-100 leading-snug mb-1.5 line-clamp-2">{alert.message}</p>
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-semibold text-brand-700 dark:text-brand-400 truncate bg-brand-100/50 dark:bg-brand-900/30 px-2 py-0.5 rounded">{alert.transmitter_id}</span>
-                      <span className="text-[10px] text-gray-400 dark:text-gray-500 flex-shrink-0 whitespace-nowrap bg-white dark:bg-slate-800 px-1.5 py-0.5 rounded shadow-sm border border-gray-100 dark:border-slate-600 font-medium">
-                        {formatDateTime(alert.timestamp, timeZone).split(' ')[1]}
-                      </span>
+
+            <div className="space-y-2.5 flex-1 overflow-y-auto pr-1 custom-scrollbar">
+              {sortedDashboardAlerts.length > 0 ? sortedDashboardAlerts.slice(0, 8).map((alert) => {
+                const isActiveAlert = alert.status === 'active';
+                return (
+                  <div
+                    key={alert.id}
+                    className={`flex items-center justify-between gap-2.5 p-3 rounded-xl border transition-all ${
+                      isActiveAlert
+                        ? 'bg-slate-50/90 dark:bg-slate-700/50 border-slate-200/80 dark:border-slate-600/60 hover:bg-white dark:hover:bg-slate-700 hover:shadow-sm'
+                        : 'bg-slate-50/40 dark:bg-slate-800/40 border-slate-100 dark:border-slate-700/40 opacity-60'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                      <div className={`w-2.5 h-2.5 mt-1.5 rounded-full flex-shrink-0 ${
+                        alert.severity === 'critical' ? 'bg-red-500' : alert.severity === 'warning' ? 'bg-amber-500' : 'bg-blue-400'
+                      }`} />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-xs font-bold text-gray-900 dark:text-gray-100 leading-snug line-clamp-2">{alert.message}</p>
+                        <div className="flex items-center gap-2 mt-1">
+                          <span className="text-[11px] font-bold text-brand-700 dark:text-brand-400 bg-brand-100/60 dark:bg-brand-900/30 px-1.5 py-0.5 rounded">
+                            {alert.transmitter_id}
+                          </span>
+                          <span className="text-[10px] text-gray-400 dark:text-gray-400 font-medium">
+                            {formatDateTime(alert.timestamp, timeZone).split(' ')[1] || formatShortAgo(alert.timestamp)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 flex-shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => openTransmitterOnMap(alert.transmitter_id)}
+                        className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold flex items-center gap-1 transition-colors"
+                        title="Locate PTT on Live Map"
+                      >
+                        <MapPin size={12} className="text-brand-600 dark:text-brand-400" />
+                        <span>Map</span>
+                      </button>
+                      {isActiveAlert && (
+                        <button
+                          type="button"
+                          onClick={() => resolveAlert(alert.id)}
+                          className="p-1.5 rounded-lg border border-emerald-200 dark:border-emerald-800/50 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-900/30 dark:hover:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 transition-colors"
+                          title="Resolve alert"
+                        >
+                          <Check size={13} />
+                        </button>
+                      )}
                     </div>
                   </div>
-                </div>
-              )) : (
-                <div className="h-full flex flex-col items-center justify-center text-gray-400 space-y-3">
-                  <div className="w-16 h-16 rounded-full bg-gray-50 dark:bg-slate-700/50 flex items-center justify-center">
-                    <ShieldAlert size={28} className="text-gray-300 dark:text-gray-500" />
+                );
+              }) : (
+                <div className="py-10 flex flex-col items-center justify-center text-gray-400 space-y-2">
+                  <div className="w-12 h-12 rounded-full bg-gray-50 dark:bg-slate-700/50 flex items-center justify-center">
+                    <ShieldAlert size={24} className="text-gray-300 dark:text-gray-500" />
                   </div>
                   <span className="text-sm font-semibold">No anomalies detected</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Field Camps Quick-Jump */}
+          <div className="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-700 shadow-sm">
+            <div className="mb-3">
+              <h3 className="text-base font-bold text-gray-900 dark:text-white leading-tight">Field Camps Quick-Jump</h3>
+              <p className="text-xs text-gray-500 dark:text-gray-400">Fly directly to camp sector on Live Map</p>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              {FIXED_FIELD_CAMPS.map((camp) => (
+                <button
+                  type="button"
+                  key={camp.id}
+                  onClick={() => flyToMapLocation(camp.lat, camp.lon, 11)}
+                  className="flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-emerald-50 dark:bg-slate-700/50 dark:hover:bg-emerald-900/20 border border-slate-200/80 hover:border-emerald-300 dark:border-slate-600/60 transition-all text-left group"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Tent size={14} className="text-emerald-600 dark:text-emerald-400 flex-shrink-0" />
+                    <span className="text-xs font-bold text-slate-800 dark:text-slate-200 truncate">
+                      {camp.nameEn ? camp.nameEn.replace(' Camp', '') : camp.name}
+                    </span>
+                  </div>
+                  <ArrowRight size={13} className="text-emerald-600 dark:text-emerald-400 opacity-70 group-hover:translate-x-0.5 transition-transform flex-shrink-0" />
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Recent Fleet & Quick Control */}
+          <div className="bg-white dark:bg-slate-800 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-700 shadow-sm flex flex-col">
+            <div className="flex items-center justify-between mb-3 gap-2">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h3 className="text-base font-bold text-gray-900 dark:text-white leading-tight">Recent Fleet &amp; Quick Control</h3>
+                  {fleetStatusFilter !== 'All' && (
+                    <button
+                      type="button"
+                      onClick={() => setFleetStatusFilter('All')}
+                      className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-brand-100 text-brand-800 dark:bg-brand-900/40 dark:text-brand-300 flex items-center gap-1"
+                    >
+                      {fleetStatusFilter} <X size={10} />
+                    </button>
+                  )}
+                </div>
+                <p className="text-xs text-gray-500 dark:text-gray-400">Latest telemetry fixes · jump to map or report</p>
+              </div>
+              <button
+                type="button"
+                onClick={openTransmittersDatabase}
+                className="text-xs font-bold text-slate-600 hover:text-brand-700 dark:text-slate-300 dark:hover:text-brand-300 whitespace-nowrap flex items-center gap-1 transition-colors"
+              >
+                All PTTs <ArrowRight size={12} />
+              </button>
+            </div>
+
+            <div className="overflow-x-auto">
+              {filteredRecentFleet.length > 0 ? (
+                <table className="w-full text-xs text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-700 text-[10px] uppercase text-slate-400 font-bold">
+                      <th className="py-2 pr-2">PTT ID</th>
+                      <th className="py-2 px-2">Status</th>
+                      <th className="py-2 px-2">Batt</th>
+                      <th className="py-2 px-2">Last Fix</th>
+                      <th className="py-2 pl-2 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-700/60">
+                    {filteredRecentFleet.map((tx) => {
+                      const st = normalizeStatus(tx.derived_status || tx.status);
+                      let badgeCls = 'bg-slate-100 text-slate-700 dark:bg-slate-700 dark:text-slate-200';
+                      if (st === 'Active') badgeCls = 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300';
+                      else if (st === 'Static test') badgeCls = 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900/40 dark:text-yellow-300';
+                      else if (st === 'Potential Mortality') badgeCls = 'bg-orange-100 text-orange-800 dark:bg-orange-900/40 dark:text-orange-300';
+                      else if (st === 'Dead') badgeCls = 'bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300';
+                      else if (st === 'Inactive') badgeCls = 'bg-slate-900 text-white dark:bg-slate-600';
+
+                      const volt = tx.battery_voltage;
+                      const battClass = volt && volt < 3.6
+                        ? 'text-red-600 dark:text-red-400 font-bold'
+                        : volt && volt < 3.8
+                          ? 'text-amber-600 dark:text-amber-400 font-semibold'
+                          : 'text-slate-700 dark:text-slate-300 font-semibold';
+
+                      return (
+                        <tr key={tx.id || tx.platform_id} className="hover:bg-slate-50/80 dark:hover:bg-slate-700/40 transition-colors">
+                          <td className="py-2.5 pr-2 font-extrabold text-gray-900 dark:text-white">{tx.platform_id}</td>
+                          <td className="py-2.5 px-2">
+                            <span className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap ${badgeCls}`}>
+                              {st === 'Potential Mortality' ? 'Mortality' : st}
+                            </span>
+                          </td>
+                          <td className={`py-2.5 px-2 whitespace-nowrap ${battClass}`}>
+                            {volt ? formatBattery(volt) : '--'}
+                          </td>
+                          <td className="py-2.5 px-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                            {formatShortAgo(tx.last_fix)}
+                          </td>
+                          <td className="py-2.5 pl-2 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => openTransmitterOnMap(String(tx.platform_id))}
+                                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-brand-50 hover:border-brand-300 text-brand-600 dark:text-brand-400 transition-colors"
+                                title="Locate on Live Map"
+                              >
+                                <MapPin size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openTransmitterReport(String(tx.platform_id))}
+                                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition-colors"
+                                title="Open Report for PTT"
+                              >
+                                <FileText size={12} />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              ) : (
+                <div className="py-6 text-center text-xs text-slate-400">
+                  No transmitters match the selected filter.
                 </div>
               )}
             </div>
