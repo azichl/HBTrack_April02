@@ -1129,7 +1129,12 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
   const savedViewportRef = useRef<{ center: [number, number]; zoom: number } | null>(null);
   const [justSavedPerId, setJustSavedPerId] = useState<string | null>(null);
   const [insetMapPos, setInsetMapPos] = useState<{ x: number; y: number }>({ x: 14, y: 14 });
+  const [insetMapSize, setInsetMapSize] = useState<{ width: number; height: number }>({ width: 280, height: 215 });
   const [insetMapZoom, setInsetMapZoom] = useState<number>(10);
+  const [insetIconScale, setInsetIconScale] = useState<number>(1.0);
+  const [insetLabelScale, setInsetLabelScale] = useState<number>(1.0);
+  const [insetIdLabelPos, setInsetIdLabelPos] = useState<[number, number] | null>(null);
+  const [insetDateLabelPos, setInsetDateLabelPos] = useState<[number, number] | null>(null);
 
   // Sync with exportedMapView
   useEffect(() => {
@@ -1934,10 +1939,17 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       if (saved.distUnit) setDistUnit(saved.distUnit);
       if (saved.flightTrackConfig) setFlightTrackConfig(saved.flightTrackConfig);
       if (saved.insetMapPos) setInsetMapPos(saved.insetMapPos);
+      if (saved.insetMapSize) setInsetMapSize(saved.insetMapSize);
       if (saved.insetMapZoom !== undefined) setInsetMapZoom(saved.insetMapZoom);
+      if (saved.insetIconScale !== undefined) setInsetIconScale(saved.insetIconScale);
+      if (saved.insetLabelScale !== undefined) setInsetLabelScale(saved.insetLabelScale);
+      setInsetIdLabelPos(saved.insetIdLabelPos ?? null);
+      setInsetDateLabelPos(saved.insetDateLabelPos ?? null);
     } else {
       hasCustomViewportRef.current = false;
       savedViewportRef.current = null;
+      setInsetIdLabelPos(null);
+      setInsetDateLabelPos(null);
       setCustomCampDistPositions({});
       setCustomCampLabelPositions({});
       setCustomReleaseDistPos(null);
@@ -2018,7 +2030,12 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       distUnit,
       flightTrackConfig,
       insetMapPos,
+      insetMapSize,
       insetMapZoom,
+      insetIconScale,
+      insetLabelScale,
+      insetIdLabelPos,
+      insetDateLabelPos,
     });
 
     setJustSavedPerId(ptt);
@@ -2042,7 +2059,8 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     themeColors, sectionVisibility, legendItems, legendStore, isLegendCustomizedByUser,
     showFooter, tableMode, historyRowCount, mapImageFit,
     reportLanguage, coordFormat, distUnit, flightTrackConfig,
-    insetMapPos, insetMapZoom
+    insetMapPos, insetMapSize, insetMapZoom,
+    insetIconScale, insetLabelScale, insetIdLabelPos, insetDateLabelPos
   ]);
 
   const handleUpdateLegendItem = useCallback((id: string, updates: Partial<CustomLegendItem>) => {
@@ -7828,9 +7846,19 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
                         mainMapInstance={mapInstance}
                         mapContainerRef={mapContainerRef}
                         pos={insetMapPos}
+                        size={insetMapSize}
                         zoom={insetMapZoom}
+                        iconScale={insetIconScale}
+                        labelScale={insetLabelScale}
+                        idLabelPos={insetIdLabelPos}
+                        dateLabelPos={insetDateLabelPos}
                         onChangePos={setInsetMapPos}
+                        onChangeSize={setInsetMapSize}
                         onChangeZoom={setInsetMapZoom}
+                        onChangeIconScale={setInsetIconScale}
+                        onChangeLabelScale={setInsetLabelScale}
+                        onChangeIdLabelPos={setInsetIdLabelPos}
+                        onChangeDateLabelPos={setInsetDateLabelPos}
                         language={reportLanguage}
                       />
                     )}

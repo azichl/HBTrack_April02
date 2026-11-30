@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { MapContainer, TileLayer, Polyline, CircleMarker, Marker, useMap } from 'react-leaflet';
 import L from 'leaflet';
-import { Plus, Minus, Crosshair, Move } from 'lucide-react';
+import { Plus, Minus, Crosshair, Move, SlidersHorizontal, RotateCcw } from 'lucide-react';
 import { getProductionTileLayer } from '../../../components/reports/QGISMapProductionReport';
 import type { TrackRenderModel } from '../../features/report-track/trackRenderModel';
 import { SmoothCtrlZoom } from '../map/SmoothCtrlZoom';
@@ -21,17 +21,28 @@ interface LastPositionInsetMapProps {
   mainMapInstance: L.Map | null;
   mapContainerRef: React.RefObject<HTMLDivElement | null>;
   pos: { x: number; y: number };
+  size: { width: number; height: number };
   zoom: number;
+  iconScale: number;
+  labelScale: number;
+  idLabelPos: [number, number] | null;
+  dateLabelPos: [number, number] | null;
   onChangePos: (pos: { x: number; y: number }) => void;
+  onChangeSize: (size: { width: number; height: number }) => void;
   onChangeZoom: (zoom: number) => void;
+  onChangeIconScale: (scale: number) => void;
+  onChangeLabelScale: (scale: number) => void;
+  onChangeIdLabelPos: (pos: [number, number] | null) => void;
+  onChangeDateLabelPos: (pos: [number, number] | null) => void;
   language?: 'ar' | 'en';
 }
 
-const InsetViewSync: React.FC<{ center: [number, number]; zoom: number; onMapReady: (m: L.Map) => void }> = ({
-  center,
-  zoom,
-  onMapReady,
-}) => {
+const InsetViewSync: React.FC<{
+  center: [number, number];
+  zoom: number;
+  size: { width: number; height: number };
+  onMapReady: (m: L.Map) => void;
+}> = ({ center, zoom, size, onMapReady }) => {
   const map = useMap();
 
   useEffect(() => {
@@ -40,6 +51,10 @@ const InsetViewSync: React.FC<{ center: [number, number]; zoom: number; onMapRea
     const t = setTimeout(() => map.invalidateSize(), 150);
     return () => clearTimeout(t);
   }, [map, onMapReady]);
+
+  useEffect(() => {
+    map.invalidateSize();
+  }, [map, size.width, size.height]);
 
   useEffect(() => {
     try {
@@ -67,17 +82,42 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
   mainMapInstance,
   mapContainerRef,
   pos,
+  size,
   zoom,
+  iconScale,
+  labelScale,
+  idLabelPos,
+  dateLabelPos,
   onChangePos,
+  onChangeSize,
   onChangeZoom,
+  onChangeIconScale,
+  onChangeLabelScale,
+  onChangeIdLabelPos,
+  onChangeDateLabelPos,
   language = 'ar',
 }) => {
   const [insetMap, setInsetMap] = useState<L.Map | null>(null);
+  const [showStyleControls, setShowStyleControls] = useState(false);
   const boxRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ startX: number; startY: number; initX: number; initY: number } | null>(null);
+  const resizeRef = useRef<{ startX: number; startY: number; initW: number; initH: number } | null>(null);
   const [arrowCoords, setArrowCoords] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
 
   const center = useMemo<[number, number]>(() => [lat, lon], [lat, lon]);
+
+  // Compute default label coordinates slightly offset from the latest pin based on current zoom
+  const effectiveIdLabelPos = useMemo<[number, number]>(() => {
+    if (idLabelPos) return idLabelPos;
+    const degOffset = 0.06 / Math.pow(2, Math.max(0, zoom - 10));
+    return [lat + degOffset * 0.28, lon - degOffset * 0.45];
+  }, [idLabelPos, lat, lon, zoom]);
+
+  const effectiveDateLabelPos = useMemo<[number, number]>(() => {
+    if (dateLabelPos) return dateLabelPos;
+    const degOffset = 0.06 / Math.pow(2, Math.max(0, zoom - 10));
+    return [lat - degOffset * 0.12, lon + degOffset * 0.48];
+  }, [dateLabelPos, lat, lon, zoom]);
 
   // Compute callout arrow from Latest Location on main map to nearest edge of inset window
   useEffect(() => {
@@ -91,22 +131,19 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
         const pt = mainMapInstance.latLngToContainerPoint(L.latLng(lat, lon));
         const containerW = mapContainerRef.current?.clientWidth || 800;
         const containerH = mapContainerRef.current?.clientHeight || 465;
-        const boxW = boxRef.current?.offsetWidth || 280;
-        const boxH = boxRef.current?.offsetHeight || 220;
+        const boxW = boxRef.current?.offsetWidth || size.width;
+        const boxH = boxRef.current?.offsetHeight || size.height;
 
-        // Clamp target inside the main map frame
         if (pt.x < 0 || pt.y < 0 || pt.x > containerW || pt.y > containerH) {
           setArrowCoords(null);
           return;
         }
 
-        // If latest point is already covered by the inset box, hide the arrow
         if (pt.x >= pos.x && pt.x <= pos.x + boxW && pt.y >= pos.y && pt.y <= pos.y + boxH) {
           setArrowCoords(null);
           return;
         }
 
-        // Connect from latest location on main map to the closest point on the inset frame edge
         const targetX = Math.max(pos.x, Math.min(pos.x + boxW, pt.x));
         const targetY = Math.max(pos.y, Math.min(pos.y + boxH, pt.y));
         setArrowCoords({ x1: pt.x, y1: pt.y, x2: targetX, y2: targetY });
@@ -124,7 +161,7 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
       mainMapInstance.off('zoom', updateArrow);
       mainMapInstance.off('resize', updateArrow);
     };
-  }, [mainMapInstance, mapContainerRef, lat, lon, pos.x, pos.y]);
+  }, [mainMapInstance, mapContainerRef, lat, lon, pos.x, pos.y, size.width, size.height]);
 
   const handleDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button')) return;
@@ -137,8 +174,8 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
     if (!dragRef.current) return;
     const parentW = mapContainerRef.current?.clientWidth || 800;
     const parentH = mapContainerRef.current?.clientHeight || 465;
-    const boxW = boxRef.current?.offsetWidth || 280;
-    const boxH = boxRef.current?.offsetHeight || 220;
+    const boxW = boxRef.current?.offsetWidth || size.width;
+    const boxH = boxRef.current?.offsetHeight || size.height;
     const nx = Math.max(6, Math.min(parentW - boxW - 6, dragRef.current.initX + (e.clientX - dragRef.current.startX)));
     const ny = Math.max(6, Math.min(parentH - boxH - 6, dragRef.current.initY + (e.clientY - dragRef.current.startY)));
     onChangePos({ x: nx, y: ny });
@@ -152,22 +189,74 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
     dragRef.current = null;
   };
 
+  const handleResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    resizeRef.current = { startX: e.clientX, startY: e.clientY, initW: size.width, initH: size.height };
+  };
+
+  const handleResizeMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!resizeRef.current) return;
+    const parentW = mapContainerRef.current?.clientWidth || 800;
+    const parentH = mapContainerRef.current?.clientHeight || 465;
+    const maxW = Math.max(200, parentW - pos.x - 10);
+    const maxH = Math.max(160, parentH - pos.y - 10);
+    const nw = Math.round(Math.max(160, Math.min(maxW, resizeRef.current.initW + (e.clientX - resizeRef.current.startX))));
+    const nh = Math.round(Math.max(130, Math.min(maxH, resizeRef.current.initH + (e.clientY - resizeRef.current.startY))));
+    onChangeSize({ width: nw, height: nh });
+  };
+
+  const handleResizeEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!resizeRef.current) return;
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch {}
+    resizeRef.current = null;
+  };
+
   const latestPinIcon = useMemo(() => {
     const color = latestPinColor || '#f97316';
+    const w = Math.round(28 * iconScale);
+    const h = Math.round(36 * iconScale);
+    const ax = Math.round(w / 2);
+    const ay = h - 2;
     return L.divIcon({
       className: 'bg-transparent',
-      html: `<div style="position:relative;width:28px;height:36px;transform:translate(-14px,-34px);">
-        <svg width="28" height="36" viewBox="0 0 28 36" xmlns="http://www.w3.org/2000/svg">
+      html: `<div style="width:${w}px;height:${h}px;">
+        <svg width="${w}" height="${h}" viewBox="0 0 28 36" xmlns="http://www.w3.org/2000/svg">
           <path d="M14 1C7.4 1 2 6.4 2 13c0 8.5 12 22 12 22s12-13.5 12-22C26 6.4 20.6 1 14 1z" fill="${color}" stroke="#ffffff" stroke-width="2"/>
           <circle cx="14" cy="13" r="4.5" fill="#ffffff"/>
         </svg>
-        <div style="position:absolute;right:24px;top:-2px;background:rgba(255,255,255,0.92);color:#9a3412;border:1px solid ${color};border-radius:4px;padding:0 4px;font-size:10px;font-weight:800;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,0.25);">${pttId}</div>
-        ${latestDateStr ? `<div style="position:absolute;left:22px;top:16px;background:rgba(255,255,255,0.92);color:#1e3a8a;border:1px solid #93c5fd;border-radius:4px;padding:0 4px;font-size:9.5px;font-weight:700;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,0.2);">${latestDateStr}</div>` : ''}
       </div>`,
+      iconSize: [w, h],
+      iconAnchor: [ax, ay],
+    });
+  }, [latestPinColor, iconScale]);
+
+  const idLabelIcon = useMemo(() => {
+    const color = latestPinColor || '#f97316';
+    const fontSize = Math.max(7, Math.round(10 * labelScale));
+    const padV = Math.max(0, Math.round(1 * labelScale));
+    const padH = Math.max(2, Math.round(4 * labelScale));
+    return L.divIcon({
+      className: 'bg-transparent',
+      html: `<div style="display:inline-block;transform:translate(-50%,-50%);cursor:grab;background:rgba(255,255,255,0.94);color:#9a3412;border:1px solid ${color};border-radius:4px;padding:${padV}px ${padH}px;font-size:${fontSize}px;line-height:1.25;font-weight:800;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,0.28);">${pttId}</div>`,
       iconSize: [0, 0],
       iconAnchor: [0, 0],
     });
-  }, [latestPinColor, pttId, latestDateStr]);
+  }, [latestPinColor, pttId, labelScale]);
+
+  const dateLabelIcon = useMemo(() => {
+    const fontSize = Math.max(7, Math.round(9.5 * labelScale));
+    const padV = Math.max(0, Math.round(1 * labelScale));
+    const padH = Math.max(2, Math.round(4 * labelScale));
+    return L.divIcon({
+      className: 'bg-transparent',
+      html: `<div style="display:inline-block;transform:translate(-50%,-50%);cursor:grab;background:rgba(255,255,255,0.94);color:#1e3a8a;border:1px solid #93c5fd;border-radius:4px;padding:${padV}px ${padH}px;font-size:${fontSize}px;line-height:1.25;font-weight:700;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,0.24);">${latestDateStr}</div>`,
+      iconSize: [0, 0],
+      iconAnchor: [0, 0],
+    });
+  }, [latestDateStr, labelScale]);
 
   return (
     <>
@@ -209,32 +298,28 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
         style={{
           left: pos.x,
           top: pos.y,
-          width: '40%',
-          minWidth: 220,
-          maxWidth: 340,
-          height: '52%',
-          minHeight: 175,
-          maxHeight: 270,
+          width: size.width,
+          height: size.height,
           zIndex: 950,
           border: '2.5px solid #8b5e34',
           borderRadius: '3px',
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Drag Handle + Zoom Controls (hidden during clean export) */}
+        {/* Drag Handle + Zoom + Size Controls (hidden during clean export) */}
         <div
           onPointerDown={handleDragStart}
           onPointerMove={handleDragMove}
           onPointerUp={handleDragEnd}
-          className="no-export-snapshot no-print no-export absolute top-1.5 right-1.5 z-[1000] flex items-center gap-1 bg-slate-900/80 backdrop-blur-xs text-white px-1.5 py-0.5 rounded shadow-md cursor-move"
+          className="no-export-snapshot no-print no-export absolute top-1.5 right-1.5 z-[1000] flex items-center gap-0.5 bg-slate-900/85 backdrop-blur-xs text-white px-1.5 py-0.5 rounded shadow-md cursor-move"
           title={language === 'en' ? 'Drag to reposition inset map' : 'اسحب لتحريك خريطة التكبير'}
         >
-          <Move size={11} className="text-amber-300" />
+          <Move size={11} className="text-amber-300 mr-0.5" />
           <button
             type="button"
             onClick={() => onChangeZoom(Math.min(17, zoom + 0.5))}
             className="p-0.5 hover:bg-white/20 rounded"
-            title="Zoom In"
+            title={language === 'en' ? 'Zoom In' : 'تكبير'}
           >
             <Plus size={11} />
           </button>
@@ -242,7 +327,7 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
             type="button"
             onClick={() => onChangeZoom(Math.max(5, zoom - 0.5))}
             className="p-0.5 hover:bg-white/20 rounded"
-            title="Zoom Out"
+            title={language === 'en' ? 'Zoom Out' : 'تصغير'}
           >
             <Minus size={11} />
           </button>
@@ -256,6 +341,111 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
           >
             <Crosshair size={11} />
           </button>
+          <button
+            type="button"
+            onClick={() => setShowStyleControls((v) => !v)}
+            className={`p-0.5 rounded ${showStyleControls ? 'bg-amber-500 text-slate-900' : 'hover:bg-white/20'}`}
+            title={language === 'en' ? 'Adjust box, label & pin sizes' : 'تعديل حجم النافذة والتسميات والأيقونة'}
+          >
+            <SlidersHorizontal size={11} />
+          </button>
+        </div>
+
+        {/* Size Controls Popover (Box, Labels, Last Position Icon) */}
+        {showStyleControls && (
+          <div
+            className="no-export-snapshot no-print no-export absolute top-8 right-1.5 z-[1001] w-52 bg-slate-900/95 backdrop-blur-md text-white rounded-lg border border-slate-700 p-2.5 shadow-2xl space-y-2 text-[10.5px]"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <div>
+              <div className="flex justify-between font-bold text-slate-200 mb-0.5">
+                <span>{language === 'en' ? 'Pin Icon Size' : 'حجم أيقونة الموقع'}</span>
+                <span className="font-mono text-amber-300">{Math.round(iconScale * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0.5}
+                max={2.0}
+                step={0.1}
+                value={iconScale}
+                onChange={(e) => onChangeIconScale(parseFloat(e.target.value))}
+                className="w-full h-1.5 accent-amber-400 cursor-pointer"
+              />
+            </div>
+
+            <div>
+              <div className="flex justify-between font-bold text-slate-200 mb-0.5">
+                <span>{language === 'en' ? 'Label Size' : 'حجم التسميات'}</span>
+                <span className="font-mono text-amber-300">{Math.round(labelScale * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min={0.6}
+                max={2.0}
+                step={0.1}
+                value={labelScale}
+                onChange={(e) => onChangeLabelScale(parseFloat(e.target.value))}
+                className="w-full h-1.5 accent-amber-400 cursor-pointer"
+              />
+            </div>
+
+            <div>
+              <div className="flex justify-between font-bold text-slate-200 mb-0.5">
+                <span>{language === 'en' ? 'Window Size' : 'حجم الإطار'}</span>
+                <span className="font-mono text-amber-300">{size.width}×{size.height}</span>
+              </div>
+              <div className="flex gap-1">
+                <button
+                  type="button"
+                  onClick={() => onChangeSize({ width: 210, height: 165 })}
+                  className="flex-1 py-0.5 bg-slate-800 hover:bg-slate-700 rounded border border-slate-600 font-bold"
+                >
+                  S
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeSize({ width: 280, height: 215 })}
+                  className="flex-1 py-0.5 bg-slate-800 hover:bg-slate-700 rounded border border-slate-600 font-bold"
+                >
+                  M
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeSize({ width: 360, height: 270 })}
+                  className="flex-1 py-0.5 bg-slate-800 hover:bg-slate-700 rounded border border-slate-600 font-bold"
+                >
+                  L
+                </button>
+              </div>
+            </div>
+
+            {(idLabelPos || dateLabelPos) && (
+              <button
+                type="button"
+                onClick={() => {
+                  onChangeIdLabelPos(null);
+                  onChangeDateLabelPos(null);
+                }}
+                className="w-full py-1 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 rounded font-bold flex items-center justify-center gap-1"
+              >
+                <RotateCcw size={10} />
+                <span>{language === 'en' ? 'Reset Dragged Labels' : 'إعادة ضبط التسميات'}</span>
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Bottom-Right Resize Corner Handle */}
+        <div
+          onPointerDown={handleResizeStart}
+          onPointerMove={handleResizeMove}
+          onPointerUp={handleResizeEnd}
+          className="no-export-snapshot no-print no-export absolute bottom-0 right-0 z-[1001] w-4 h-4 cursor-nwse-resize flex items-end justify-end p-0.5 bg-slate-900/50 hover:bg-amber-600/80 rounded-tl transition-colors"
+          title={language === 'en' ? 'Drag to resize zoom map' : 'اسحب لتغيير حجم نافذة التكبير'}
+        >
+          <svg width="9" height="9" viewBox="0 0 10 10" className="text-white">
+            <path d="M9 1L1 9M9 5L5 9" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+          </svg>
         </div>
 
         <MapContainer
@@ -271,7 +461,7 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
           style={{ width: '100%', height: '100%', direction: 'ltr' }}
         >
           <SmoothCtrlZoom ctrlStep={0.2} />
-          <InsetViewSync center={center} zoom={zoom} onMapReady={setInsetMap} />
+          <InsetViewSync center={center} zoom={zoom} size={size} onMapReady={setInsetMap} />
           {getProductionTileLayer(activeBaseLayer)}
           {showGoogleLabels && (
             <TileLayer
@@ -302,7 +492,7 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
             <CircleMarker
               key={`inset-pt-${idx}`}
               center={[fix.lat, fix.lon]}
-              radius={3.5}
+              radius={Math.max(2, Math.round(3.5 * iconScale))}
               pathOptions={{
                 color: trackColor || '#ea580c',
                 weight: 1.5,
@@ -314,6 +504,36 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
 
           {/* Latest Location Pin */}
           <Marker position={center} icon={latestPinIcon} zIndexOffset={1000} />
+
+          {/* Draggable PTT ID Label */}
+          <Marker
+            position={effectiveIdLabelPos}
+            icon={idLabelIcon}
+            draggable={true}
+            zIndexOffset={1100}
+            eventHandlers={{
+              dragend: (e) => {
+                const ll = e.target.getLatLng();
+                onChangeIdLabelPos([ll.lat, ll.lng]);
+              },
+            }}
+          />
+
+          {/* Draggable Latest Date Label */}
+          {latestDateStr && (
+            <Marker
+              position={effectiveDateLabelPos}
+              icon={dateLabelIcon}
+              draggable={true}
+              zIndexOffset={1100}
+              eventHandlers={{
+                dragend: (e) => {
+                  const ll = e.target.getLatLng();
+                  onChangeDateLabelPos([ll.lat, ll.lng]);
+                },
+              }}
+            />
+          )}
         </MapContainer>
       </div>
     </>

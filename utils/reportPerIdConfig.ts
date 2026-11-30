@@ -52,7 +52,12 @@ export interface PerIdReportConfig {
   distUnit?: 'km' | 'mi';
   flightTrackConfig?: any;
   insetMapPos?: { x: number; y: number };
+  insetMapSize?: { width: number; height: number };
   insetMapZoom?: number;
+  insetIconScale?: number;
+  insetLabelScale?: number;
+  insetIdLabelPos?: [number, number] | null;
+  insetDateLabelPos?: [number, number] | null;
 }
 
 function readAllConfigs(): Record<string, PerIdReportConfig> {
