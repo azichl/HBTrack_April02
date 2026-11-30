@@ -58,6 +58,9 @@ export interface PerIdReportConfig {
   insetLabelScale?: number;
   insetIdLabelPos?: [number, number] | null;
   insetDateLabelPos?: [number, number] | null;
+  insetArrowEnabled?: boolean;
+  insetArrowColor?: string;
+  insetArrowSize?: number;
 }
 
 function readAllConfigs(): Record<string, PerIdReportConfig> {

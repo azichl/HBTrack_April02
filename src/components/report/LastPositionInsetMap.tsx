@@ -27,6 +27,9 @@ interface LastPositionInsetMapProps {
   labelScale: number;
   idLabelPos: [number, number] | null;
   dateLabelPos: [number, number] | null;
+  arrowEnabled: boolean;
+  arrowColor: string;
+  arrowSize: number;
   onChangePos: (pos: { x: number; y: number }) => void;
   onChangeSize: (size: { width: number; height: number }) => void;
   onChangeZoom: (zoom: number) => void;
@@ -34,6 +37,9 @@ interface LastPositionInsetMapProps {
   onChangeLabelScale: (scale: number) => void;
   onChangeIdLabelPos: (pos: [number, number] | null) => void;
   onChangeDateLabelPos: (pos: [number, number] | null) => void;
+  onChangeArrowEnabled: (enabled: boolean) => void;
+  onChangeArrowColor: (color: string) => void;
+  onChangeArrowSize: (size: number) => void;
   language?: 'ar' | 'en';
 }
 
@@ -88,6 +94,9 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
   labelScale,
   idLabelPos,
   dateLabelPos,
+  arrowEnabled,
+  arrowColor,
+  arrowSize,
   onChangePos,
   onChangeSize,
   onChangeZoom,
@@ -95,6 +104,9 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
   onChangeLabelScale,
   onChangeIdLabelPos,
   onChangeDateLabelPos,
+  onChangeArrowEnabled,
+  onChangeArrowColor,
+  onChangeArrowSize,
   language = 'ar',
 }) => {
   const [insetMap, setInsetMap] = useState<L.Map | null>(null);
@@ -261,35 +273,49 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
   return (
     <>
       {/* Callout Arrow from Latest Position on main map to Inset Box */}
-      {arrowCoords && (
-        <svg
-          className="absolute inset-0 w-full h-full pointer-events-none"
-          style={{ zIndex: 940 }}
-        >
-          <defs>
-            <marker
-              id="inset-callout-arrowhead"
-              markerWidth="9"
-              markerHeight="7"
-              refX="7"
-              refY="3.5"
-              orient="auto"
-            >
-              <polygon points="0 0, 9 3.5, 0 7" fill="#9a6b38" />
-            </marker>
-          </defs>
-          <line
-            x1={arrowCoords.x1}
-            y1={arrowCoords.y1}
-            x2={arrowCoords.x2}
-            y2={arrowCoords.y2}
-            stroke="#9a6b38"
-            strokeWidth="3.5"
-            strokeOpacity="0.88"
-            markerEnd="url(#inset-callout-arrowhead)"
-          />
-        </svg>
-      )}
+      {arrowEnabled && arrowCoords && (() => {
+        const markerId = `inset-arrow-${arrowColor.replace('#', '')}`;
+        const headW = Math.max(8, Math.round(arrowSize * 3.2));
+        const headH = Math.max(7, Math.round(arrowSize * 2.6));
+        // Shorten line slightly so tip of arrowhead lands cleanly at the box border
+        const dx = arrowCoords.x2 - arrowCoords.x1;
+        const dy = arrowCoords.y2 - arrowCoords.y1;
+        const len = Math.hypot(dx, dy) || 1;
+        const trim = Math.min(len * 0.4, headW * 0.7);
+        const endX = arrowCoords.x2 - (dx / len) * trim;
+        const endY = arrowCoords.y2 - (dy / len) * trim;
+
+        return (
+          <svg
+            className="absolute inset-0 w-full h-full pointer-events-none"
+            style={{ zIndex: 940 }}
+          >
+            <defs>
+              <marker
+                id={markerId}
+                markerWidth={headW}
+                markerHeight={headH}
+                refX={0}
+                refY={headH / 2}
+                markerUnits="userSpaceOnUse"
+                orient="auto"
+              >
+                <polygon points={`0 0, ${headW} ${headH / 2}, 0 ${headH}`} fill={arrowColor} />
+              </marker>
+            </defs>
+            <line
+              x1={arrowCoords.x1}
+              y1={arrowCoords.y1}
+              x2={endX}
+              y2={endY}
+              stroke={arrowColor}
+              strokeWidth={arrowSize}
+              strokeOpacity="0.9"
+              markerEnd={`url(#${markerId})`}
+            />
+          </svg>
+        );
+      })()}
 
       {/* Framed Inset Zoom Map */}
       <div
@@ -417,6 +443,46 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
                   L
                 </button>
               </div>
+            </div>
+
+            <div className="pt-1.5 border-t border-slate-700 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="flex items-center gap-1.5 font-bold text-slate-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={arrowEnabled}
+                    onChange={(e) => onChangeArrowEnabled(e.target.checked)}
+                    className="rounded accent-amber-400 cursor-pointer"
+                  />
+                  <span>{language === 'en' ? 'Callout Arrow' : 'سهم التوجيه'}</span>
+                </label>
+                {arrowEnabled && (
+                  <input
+                    type="color"
+                    value={arrowColor}
+                    onChange={(e) => onChangeArrowColor(e.target.value)}
+                    className="w-6 h-4 rounded border border-slate-600 bg-transparent cursor-pointer"
+                    title={language === 'en' ? 'Arrow color' : 'لون السهم'}
+                  />
+                )}
+              </div>
+              {arrowEnabled && (
+                <div>
+                  <div className="flex justify-between font-bold text-slate-300 mb-0.5">
+                    <span>{language === 'en' ? 'Arrow Size' : 'حجم السهم'}</span>
+                    <span className="font-mono text-amber-300">{arrowSize.toFixed(1)}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={1.5}
+                    max={8}
+                    step={0.5}
+                    value={arrowSize}
+                    onChange={(e) => onChangeArrowSize(parseFloat(e.target.value))}
+                    className="w-full h-1.5 accent-amber-400 cursor-pointer"
+                  />
+                </div>
+              )}
             </div>
 
             {(idLabelPos || dateLabelPos) && (
