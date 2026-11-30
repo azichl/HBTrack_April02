@@ -2701,12 +2701,18 @@ const LiveTrackingInner = () => {
 
   const getTileLayer = (layerId: string) => {
     switch(layerId) {
-      case 'roadmap': return <TileLayer url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" attribution='&copy; OpenStreetMap' crossOrigin="anonymous" />;
-      case 'google_roadmap': return <TileLayer url="https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}" attribution='&copy; Google' crossOrigin="anonymous" />;
-      case 'google_hybrid': return <TileLayer url="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}" attribution='&copy; Google' crossOrigin="anonymous" />;
-      case 'scienceterrain': return <TileLayer url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}" attribution='&copy; Esri' crossOrigin="anonymous" />;
-      case 'maptiler_outdoor': return <TileLayer url="https://api.maptiler.com/maps/satellite/{z}/{x}/{y}.jpg?key=wSEj7Jfw4drYYrF3X294" attribution='&copy; MapTiler' crossOrigin="anonymous" />;
-      default: return <TileLayer url="https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}" attribution='&copy; Google' crossOrigin="anonymous" />;
+      case 'roadmap':
+        return <TileLayer key="base-roadmap" url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" attribution='&copy; OpenStreetMap' crossOrigin="anonymous" zIndex={1} maxNativeZoom={19} maxZoom={21} />;
+      case 'google_roadmap':
+        return <TileLayer key="base-google_roadmap" url="https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}" attribution='&copy; Google' crossOrigin="anonymous" zIndex={1} maxNativeZoom={20} maxZoom={21} />;
+      case 'google_hybrid':
+        return <TileLayer key="base-google_hybrid" url="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}" attribution='&copy; Google' crossOrigin="anonymous" zIndex={1} maxNativeZoom={20} maxZoom={21} />;
+      case 'scienceterrain':
+        return <TileLayer key="base-scienceterrain" url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}" attribution='&copy; Esri' crossOrigin="anonymous" zIndex={1} maxNativeZoom={19} maxZoom={21} />;
+      case 'maptiler_outdoor':
+        return <TileLayer key="base-maptiler_outdoor" url="https://api.maptiler.com/maps/satellite/{z}/{x}/{y}.jpg?key=wSEj7Jfw4drYYrF3X294" attribution='&copy; MapTiler' crossOrigin="anonymous" zIndex={1} maxNativeZoom={20} maxZoom={21} />;
+      default:
+        return <TileLayer key={`base-${layerId || 'default'}`} url="https://mt1.google.com/vt/lyrs=m&x={x}&y={y}&z={z}" attribution='&copy; Google' crossOrigin="anonymous" zIndex={1} maxNativeZoom={20} maxZoom={21} />;
     }
   };
 
@@ -2769,6 +2775,7 @@ const LiveTrackingInner = () => {
             
             {showLabels && (
                  <TileLayer 
+                    key="overlay-google-labels"
                     url="https://mt1.google.com/vt/lyrs=h&x={x}&y={y}&z={z}" 
                     attribution="&copy; Google"
                     zIndex={500}
@@ -2789,16 +2796,16 @@ const LiveTrackingInner = () => {
 
             {/* GEE Satellite Layers */}
             {activeGeeLayer === 'ndvi' && geeNdviTileUrl && (
-                <TileLayer url={geeNdviTileUrl} zIndex={400} />
+                <TileLayer key={`gee-ndvi-${geeNdviTileUrl}`} url={geeNdviTileUrl} zIndex={400} />
             )}
             {activeGeeLayer === 'savi' && geeSaviTileUrl && (
-                <TileLayer url={geeSaviTileUrl} zIndex={400} />
+                <TileLayer key={`gee-savi-${geeSaviTileUrl}`} url={geeSaviTileUrl} zIndex={400} />
             )}
             {activeGeeLayer === 'ndwi' && geeNdwiTileUrl && (
-                <TileLayer url={geeNdwiTileUrl} zIndex={400} />
+                <TileLayer key={`gee-ndwi-${geeNdwiTileUrl}`} url={geeNdwiTileUrl} zIndex={400} />
             )}
             {activeGeeLayer === 'lst' && geeLstTileUrl && (
-                <TileLayer url={geeLstTileUrl} zIndex={400} />
+                <TileLayer key={`gee-lst-${geeLstTileUrl}`} url={geeLstTileUrl} zIndex={400} />
             )}
             
             {/* QGIS Imported Vector Layers */}
