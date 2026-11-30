@@ -13,6 +13,7 @@ export type SectionId =
   | 'legend'
   | 'scaleBar'
   | 'northArrow'
+  | 'insetZoomMap'
   | 'footer';
 
 export interface MapLabel {
@@ -234,6 +235,7 @@ export const DEFAULT_SECTIONS: Record<SectionId, boolean> = {
   legend: true,
   scaleBar: true,
   northArrow: true,
+  insetZoomMap: false,
   footer: true,
 };
 
@@ -249,5 +251,6 @@ export const DEFAULT_SECTION_ORDER: SectionId[] = [
   'legend',
   'scaleBar',
   'northArrow',
+  'insetZoomMap',
   'footer',
 ];

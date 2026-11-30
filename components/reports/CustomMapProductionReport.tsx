@@ -49,6 +49,7 @@ import { MapLabelsOverlay } from '../../src/components/report/MapLabelsOverlay';
 import { MapLabel, ReportLegendItem, SectionId, DEFAULT_MAP_ELEMENTS, MapElements } from '../../src/types/report';
 import { loadReportConfigForId, saveReportConfigForId } from '../../utils/reportPerIdConfig';
 import { SmoothCtrlZoom } from '../../src/components/map/SmoothCtrlZoom';
+import { LastPositionInsetMap } from '../../src/components/report/LastPositionInsetMap';
 import { TrackPathSettings, DEFAULT_TRACK_SETTINGS } from '../../src/types/track';
 import { useReportFixes } from '../../src/features/report-track/useReportFixes';
 import { TrackOverlay, leafletAdapter } from '../../src/features/report-track/TrackOverlay';
@@ -767,6 +768,7 @@ export interface ReportSectionVisibility {
   legendBar: boolean;
   scaleBar: boolean;
   northArrow: boolean;
+  insetZoomMap?: boolean;
   footer: boolean;
 }
 
@@ -808,6 +810,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     legendBar: true,
     scaleBar: true,
     northArrow: true,
+    insetZoomMap: false,
     footer: true,
   });
 
@@ -1125,6 +1128,8 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
   const hasCustomViewportRef = useRef<boolean>(false);
   const savedViewportRef = useRef<{ center: [number, number]; zoom: number } | null>(null);
   const [justSavedPerId, setJustSavedPerId] = useState<string | null>(null);
+  const [insetMapPos, setInsetMapPos] = useState<{ x: number; y: number }>({ x: 14, y: 14 });
+  const [insetMapZoom, setInsetMapZoom] = useState<number>(10);
 
   // Sync with exportedMapView
   useEffect(() => {
@@ -1928,6 +1933,8 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       if (saved.coordFormat) setCoordFormat(saved.coordFormat);
       if (saved.distUnit) setDistUnit(saved.distUnit);
       if (saved.flightTrackConfig) setFlightTrackConfig(saved.flightTrackConfig);
+      if (saved.insetMapPos) setInsetMapPos(saved.insetMapPos);
+      if (saved.insetMapZoom !== undefined) setInsetMapZoom(saved.insetMapZoom);
     } else {
       hasCustomViewportRef.current = false;
       savedViewportRef.current = null;
@@ -2010,6 +2017,8 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       coordFormat,
       distUnit,
       flightTrackConfig,
+      insetMapPos,
+      insetMapZoom,
     });
 
     setJustSavedPerId(ptt);
@@ -2032,7 +2041,8 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     customPttInterDistPositions, mapLabels, savedMeasurements, mapElements,
     themeColors, sectionVisibility, legendItems, legendStore, isLegendCustomizedByUser,
     showFooter, tableMode, historyRowCount, mapImageFit,
-    reportLanguage, coordFormat, distUnit, flightTrackConfig
+    reportLanguage, coordFormat, distUnit, flightTrackConfig,
+    insetMapPos, insetMapZoom
   ]);
 
   const handleUpdateLegendItem = useCallback((id: string, updates: Partial<CustomLegendItem>) => {
@@ -2237,6 +2247,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     legend: sectionVisibility.legendBar,
     scaleBar: sectionVisibility.scaleBar,
     northArrow: sectionVisibility.northArrow,
+    insetZoomMap: !!sectionVisibility.insetZoomMap,
     footer: sectionVisibility.footer,
   }), [sectionVisibility]);
 
@@ -2254,6 +2265,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       legendBar: s.legend,
       scaleBar: s.scaleBar,
       northArrow: s.northArrow,
+      insetZoomMap: s.insetZoomMap,
       footer: s.footer,
     }));
   }, []);
@@ -5378,6 +5390,15 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
                 <label className="flex items-center gap-1.5 cursor-pointer bg-white dark:bg-slate-800 p-1.5 rounded-lg border border-gray-200 dark:border-slate-700 hover:bg-gray-50">
                   <input
                     type="checkbox"
+                    checked={!!sectionVisibility.insetZoomMap}
+                    onChange={(e) => setSectionVisibility(prev => ({ ...prev, insetZoomMap: e.target.checked }))}
+                    className="rounded text-brand-600 w-3.5 h-3.5 cursor-pointer"
+                  />
+                  <span>خريطة التكبير لآخر موقع (Zoom Inset)</span>
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer bg-white dark:bg-slate-800 p-1.5 rounded-lg border border-gray-200 dark:border-slate-700 hover:bg-gray-50">
+                  <input
+                    type="checkbox"
                     checked={sectionVisibility.footer}
                     onChange={(e) => setSectionVisibility(prev => ({ ...prev, footer: e.target.checked }))}
                     className="rounded text-brand-600 w-3.5 h-3.5 cursor-pointer"
@@ -7789,6 +7810,30 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
                       )}
 
                     </MapContainer>
+
+                    {/* Inset Zoom Map on Bird's Last Position (Toggled via Sections) */}
+                    {sectionVisibility.insetZoomMap && metrics.lLat && metrics.lLon && (
+                      <LastPositionInsetMap
+                        lat={metrics.lLat}
+                        lon={metrics.lLon}
+                        pttId={selectedPttId}
+                        latestDateStr={telemetryData.lastGpsPos.dateStr || ''}
+                        activeBaseLayer={activeBaseLayer}
+                        showGoogleLabels={showGoogleLabels}
+                        trackModel={trackRenderModel}
+                        trackColor={effectiveTrackSettings.color || themeColors.trackLineColor}
+                        trackWeight={effectiveTrackSettings.weight || 3}
+                        trackDashed={!!effectiveTrackSettings.dashed}
+                        latestPinColor={mapElements.latest?.color || themeColors.latestPinColor}
+                        mainMapInstance={mapInstance}
+                        mapContainerRef={mapContainerRef}
+                        pos={insetMapPos}
+                        zoom={insetMapZoom}
+                        onChangePos={setInsetMapPos}
+                        onChangeZoom={setInsetMapZoom}
+                        language={reportLanguage}
+                      />
+                    )}
 
                     {/* Floating Measurement Tool Controls (Like Live Tracking Overlay) */}
                     {(isMeasuring || savedMeasurements.length > 0 || currentMeasurePoints.length > 0) && (

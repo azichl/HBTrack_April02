@@ -24,6 +24,7 @@ const SECTION_DEFS: { id: SectionId; ar: string; en: string }[] = [
   { id: 'legend', ar: 'مفتاح الخريطة (Legend)', en: 'Map Legend' },
   { id: 'scaleBar', ar: 'مقياس الرسم (Scale Bar)', en: 'Scale Bar' },
   { id: 'northArrow', ar: 'سهم الشمال (North Arrow)', en: 'North Arrow' },
+  { id: 'insetZoomMap', ar: 'خريطة التكبير لآخر موقع (Zoom Inset)', en: 'Last Position Zoom Map' },
   { id: 'footer', ar: 'تذييل التقرير (Footer)', en: 'Report Footer' },
 ];
 

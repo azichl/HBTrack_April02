@@ -51,6 +51,8 @@ export interface PerIdReportConfig {
   coordFormat?: 'DD' | 'DMM' | 'DMS';
   distUnit?: 'km' | 'mi';
   flightTrackConfig?: any;
+  insetMapPos?: { x: number; y: number };
+  insetMapZoom?: number;
 }
 
 function readAllConfigs(): Record<string, PerIdReportConfig> {
