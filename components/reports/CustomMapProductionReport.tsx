@@ -1138,6 +1138,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
   const [insetArrowEnabled, setInsetArrowEnabled] = useState<boolean>(true);
   const [insetArrowColor, setInsetArrowColor] = useState<string>('#9a6b38');
   const [insetArrowSize, setInsetArrowSize] = useState<number>(3.5);
+  const [insetTrackType, setInsetTrackType] = useState<'ALL' | 'GPS' | 'DOPPLER'>('ALL');
 
   // Sync with exportedMapView
   useEffect(() => {
@@ -1951,6 +1952,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       setInsetArrowEnabled(saved.insetArrowEnabled ?? true);
       setInsetArrowColor(saved.insetArrowColor || '#9a6b38');
       setInsetArrowSize(saved.insetArrowSize ?? 3.5);
+      setInsetTrackType(saved.insetTrackType || 'ALL');
     } else {
       hasCustomViewportRef.current = false;
       savedViewportRef.current = null;
@@ -1959,6 +1961,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       setInsetArrowEnabled(true);
       setInsetArrowColor('#9a6b38');
       setInsetArrowSize(3.5);
+      setInsetTrackType('ALL');
       setCustomCampDistPositions({});
       setCustomCampLabelPositions({});
       setCustomReleaseDistPos(null);
@@ -2048,6 +2051,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       insetArrowEnabled,
       insetArrowColor,
       insetArrowSize,
+      insetTrackType,
     });
 
     setJustSavedPerId(ptt);
@@ -2073,7 +2077,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     reportLanguage, coordFormat, distUnit, flightTrackConfig,
     insetMapPos, insetMapSize, insetMapZoom,
     insetIconScale, insetLabelScale, insetIdLabelPos, insetDateLabelPos,
-    insetArrowEnabled, insetArrowColor, insetArrowSize
+    insetArrowEnabled, insetArrowColor, insetArrowSize, insetTrackType
   ]);
 
   const handleUpdateLegendItem = useCallback((id: string, updates: Partial<CustomLegendItem>) => {
@@ -7851,10 +7855,12 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
                         latestDateStr={telemetryData.lastGpsPos.dateStr || ''}
                         activeBaseLayer={activeBaseLayer}
                         showGoogleLabels={showGoogleLabels}
-                        trackModel={trackRenderModel}
+                        fixes={reportFixes}
+                        trackSettings={effectiveTrackSettings}
+                        trackType={insetTrackType}
                         trackColor={effectiveTrackSettings.color || themeColors.trackLineColor}
-                        trackWeight={effectiveTrackSettings.weight || 3}
-                        trackDashed={!!effectiveTrackSettings.dashed}
+                        trackWeight={effectiveTrackSettings.width || 3}
+                        trackDashed={effectiveTrackSettings.dash === 'dashed' || effectiveTrackSettings.dash === 'dotted'}
                         latestPinColor={mapElements.latest?.color || themeColors.latestPinColor}
                         mainMapInstance={mapInstance}
                         mapContainerRef={mapContainerRef}
@@ -7878,6 +7884,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
                         onChangeArrowEnabled={setInsetArrowEnabled}
                         onChangeArrowColor={setInsetArrowColor}
                         onChangeArrowSize={setInsetArrowSize}
+                        onChangeTrackType={setInsetTrackType}
                         language={reportLanguage}
                       />
                     )}

@@ -61,6 +61,7 @@ export interface PerIdReportConfig {
   insetArrowEnabled?: boolean;
   insetArrowColor?: string;
   insetArrowSize?: number;
+  insetTrackType?: 'ALL' | 'GPS' | 'DOPPLER';
 }
 
 function readAllConfigs(): Record<string, PerIdReportConfig> {

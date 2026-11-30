@@ -3,7 +3,12 @@ import { MapContainer, TileLayer, Polyline, CircleMarker, Marker, useMap } from 
 import L from 'leaflet';
 import { Plus, Minus, Crosshair, Move, SlidersHorizontal, RotateCcw } from 'lucide-react';
 import { getProductionTileLayer } from '../../../components/reports/QGISMapProductionReport';
-import type { TrackRenderModel } from '../../features/report-track/trackRenderModel';
+import {
+  buildTrackRenderModel,
+  type Fix,
+  type PointType,
+  type TrackSettings,
+} from '../../features/report-track/trackRenderModel';
 import { SmoothCtrlZoom } from '../map/SmoothCtrlZoom';
 
 interface LastPositionInsetMapProps {
@@ -13,7 +18,9 @@ interface LastPositionInsetMapProps {
   latestDateStr: string;
   activeBaseLayer: 'google_hybrid' | 'google_roadmap' | 'google_satellite' | 'scienceterrain' | 'roadmap';
   showGoogleLabels: boolean;
-  trackModel: TrackRenderModel;
+  fixes: Fix[];
+  trackSettings: TrackSettings;
+  trackType: PointType;
   trackColor: string;
   trackWeight: number;
   trackDashed: boolean;
@@ -40,6 +47,7 @@ interface LastPositionInsetMapProps {
   onChangeArrowEnabled: (enabled: boolean) => void;
   onChangeArrowColor: (color: string) => void;
   onChangeArrowSize: (size: number) => void;
+  onChangeTrackType: (trackType: PointType) => void;
   language?: 'ar' | 'en';
 }
 
@@ -80,7 +88,9 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
   latestDateStr,
   activeBaseLayer,
   showGoogleLabels,
-  trackModel,
+  fixes,
+  trackSettings,
+  trackType,
   trackColor,
   trackWeight,
   trackDashed,
@@ -107,6 +117,7 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
   onChangeArrowEnabled,
   onChangeArrowColor,
   onChangeArrowSize,
+  onChangeTrackType,
   language = 'ar',
 }) => {
   const [insetMap, setInsetMap] = useState<L.Map | null>(null);
@@ -117,6 +128,11 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
   const [arrowCoords, setArrowCoords] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
 
   const center = useMemo<[number, number]>(() => [lat, lon], [lat, lon]);
+
+  const trackModel = useMemo(
+    () => buildTrackRenderModel(fixes, { ...trackSettings, type: trackType }),
+    [fixes, trackSettings, trackType]
+  );
 
   // Compute default label coordinates slightly offset from the latest pin based on current zoom
   const effectiveIdLabelPos = useMemo<[number, number]>(() => {
@@ -332,6 +348,28 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
         }}
         onClick={(e) => e.stopPropagation()}
       >
+        {/* Track Type Quick Filter Pill (GPS / Doppler / All - only on this zoom map) */}
+        <div
+          className="no-export-snapshot no-print no-export absolute top-1.5 left-1.5 z-[1000] flex items-center bg-slate-900/85 backdrop-blur-xs text-white p-0.5 rounded shadow-md text-[10px] font-bold"
+          onPointerDown={(e) => e.stopPropagation()}
+          title={language === 'en' ? 'Filter track points on zoom map only' : 'تصفية نقاط المسار على خريطة التكبير فقط'}
+        >
+          {(['ALL', 'GPS', 'DOPPLER'] as PointType[]).map((mode) => (
+            <button
+              key={mode}
+              type="button"
+              onClick={() => onChangeTrackType(mode)}
+              className={`px-1.5 py-0.5 rounded transition-colors ${
+                trackType === mode
+                  ? 'bg-amber-500 text-slate-950'
+                  : 'text-slate-200 hover:bg-white/15'
+              }`}
+            >
+              {mode === 'ALL' ? (language === 'en' ? 'All' : 'الكل') : mode === 'GPS' ? 'GPS' : 'Doppler'}
+            </button>
+          ))}
+        </div>
+
         {/* Drag Handle + Zoom + Size Controls (hidden during clean export) */}
         <div
           onPointerDown={handleDragStart}
@@ -554,19 +592,27 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
           ))}
 
           {/* Track fix points */}
-          {trackModel.filtered.map((fix, idx) => (
-            <CircleMarker
-              key={`inset-pt-${idx}`}
-              center={[fix.lat, fix.lon]}
-              radius={Math.max(2, Math.round(3.5 * iconScale))}
-              pathOptions={{
-                color: trackColor || '#ea580c',
-                weight: 1.5,
-                fillColor: '#ffffff',
-                fillOpacity: 1,
-              }}
-            />
-          ))}
+          {trackModel.filtered.map((fix, idx) => {
+            const ptColor =
+              trackSettings.pointColorMode === 'type'
+                ? fix.kind === 'GPS'
+                  ? (trackSettings.gpsColor || '#16a34a')
+                  : (trackSettings.dopplerColor || '#ea580c')
+                : (trackColor || '#ea580c');
+            return (
+              <CircleMarker
+                key={`inset-pt-${idx}`}
+                center={[fix.lat, fix.lon]}
+                radius={Math.max(2, Math.round(3.5 * iconScale))}
+                pathOptions={{
+                  color: ptColor,
+                  weight: 1.5,
+                  fillColor: '#ffffff',
+                  fillOpacity: 1,
+                }}
+              />
+            );
+          })}
 
           {/* Latest Location Pin */}
           <Marker position={center} icon={latestPinIcon} zIndexOffset={1000} />
