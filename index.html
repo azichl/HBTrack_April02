@@ -41,6 +41,11 @@
         letter-spacing: 0.15em !important;
       }
 
+      /* Only the visible icon shape (not transparent bounding boxes or labels) captures clicks */
+      .leaflet-marker-icon.hb-strict-icon {
+        pointer-events: none !important;
+      }
+
       /* Global sleek scrollbar for Chrome/Safari compatibility */
       ::-webkit-scrollbar {
         width: 8px;

@@ -26,12 +26,12 @@ const DraggableComponent = Draggable as any;
 // Use exact user-requested hex colors for the map markers, adjusted size
 const createSvgIcon = (colorHex: string) => {
   return L.divIcon({
-    className: 'bg-transparent',
-    html: `<div style="position: relative; width: 21px; height: 35px;">
-             <img src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png" style="position: absolute; top: 0; left: 0; width: 35px; height: 35px;" />
-             <svg width="21" height="35" viewBox="0 0 25 41" xmlns="http://www.w3.org/2000/svg" style="position: absolute; top: 0; left: 0; z-index: 10;">
-               <path d="M12.5 0C5.596 0 0 5.596 0 12.5C0 21.875 12.5 41 12.5 41C12.5 41 25 21.875 25 12.5C25 5.596 19.404 0 12.5 0Z" fill="${colorHex}" stroke="#000000" stroke-width="1.5" stroke-opacity="0.3" />
-               <circle cx="12.5" cy="12.5" r="5" fill="#ffffff" opacity="0.8" />
+    className: 'bg-transparent hb-strict-icon',
+    html: `<div style="position: relative; width: 21px; height: 35px; pointer-events: none;">
+             <img src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.7.1/images/marker-shadow.png" style="position: absolute; top: 0; left: 0; width: 35px; height: 35px; pointer-events: none;" />
+             <svg width="21" height="35" viewBox="0 0 25 41" xmlns="http://www.w3.org/2000/svg" style="position: absolute; top: 0; left: 0; z-index: 10; pointer-events: none;">
+               <path d="M12.5 0C5.596 0 0 5.596 0 12.5C0 21.875 12.5 41 12.5 41C12.5 41 25 21.875 25 12.5C25 5.596 19.404 0 12.5 0Z" fill="${colorHex}" stroke="#000000" stroke-width="1.5" stroke-opacity="0.3" style="pointer-events: visiblePainted; cursor: pointer;" />
+               <circle cx="12.5" cy="12.5" r="5" fill="#ffffff" opacity="0.8" style="pointer-events: visiblePainted; cursor: pointer;" />
              </svg>
            </div>`,
     iconSize: [21, 35],
@@ -84,10 +84,10 @@ const measureEndIcon = L.divIcon({
     iconAnchor: [8, 8]
 });
 
-// Fixed Field Camp Icon Helper
+// Fixed Field Camp Icon Helper — only the 38x38 camp circle itself captures clicks (not the label or surrounding area)
 const createCampIcon = (campName: string) => L.divIcon({
-  className: 'bg-transparent',
-  html: `<div style="display: flex; flex-direction: column; align-items: center; pointer-events: auto; cursor: pointer; user-select: none;">
+  className: 'bg-transparent hb-strict-icon',
+  html: `<div style="position: relative; width: 38px; height: 38px; pointer-events: none; user-select: none;">
            <div style="
              position: relative;
              width: 38px;
@@ -100,17 +100,22 @@ const createCampIcon = (campName: string) => L.divIcon({
              align-items: center;
              justify-content: center;
              color: #ffffff;
+             pointer-events: auto;
+             cursor: pointer;
              transition: transform 0.15s ease;
            ">
-             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+             <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="pointer-events: none;">
                <path d="M19 20 10 4 1 20h18Z" fill="#34d399" fill-opacity="0.35"/>
                <path d="M10 4 23 20"/>
                <path d="m10 4 4.5 16"/>
              </svg>
-             <div style="position: absolute; top: -1px; right: -1px; width: 10px; height: 10px; border-radius: 50%; background: #34d399; border: 1.5px solid #ffffff;"></div>
+             <div style="position: absolute; top: -1px; right: -1px; width: 10px; height: 10px; border-radius: 50%; background: #34d399; border: 1.5px solid #ffffff; pointer-events: none;"></div>
            </div>
            <div style="
-             margin-top: 3px;
+             position: absolute;
+             top: 41px;
+             left: 50%;
+             transform: translateX(-50%);
              background: rgba(15, 23, 42, 0.94);
              color: #ffffff;
              padding: 2px 7px;
@@ -123,12 +128,13 @@ const createCampIcon = (campName: string) => L.divIcon({
              font-family: 'Sakkal Majalla', sans-serif;
              direction: rtl;
              line-height: 1.2;
+             pointer-events: none;
            ">
              ${campName}
            </div>
          </div>`,
-  iconSize: [110, 60],
-  iconAnchor: [55, 19],
+  iconSize: [38, 38],
+  iconAnchor: [19, 19],
   popupAnchor: [0, -22]
 });
 
@@ -555,6 +561,8 @@ interface TransmitterMarkerProps {
     birds?: any[];
     historyPaths?: any[];
     historyFixType?: string;
+    isMeasuring?: boolean;
+    onMeasurePoint?: (lat: number, lon: number) => void;
 }
 
 // Component to dynamically fetch and display 2-m Air Temp for the latest position
@@ -605,7 +613,9 @@ const TransmitterMarkerInner: React.FC<TransmitterMarkerProps> = ({
     transmitters = [],
     birds = [],
     historyPaths = [],
-    historyFixType = 'All'
+    historyFixType = 'All',
+    isMeasuring = false,
+    onMeasurePoint
 }) => {
     const { setActiveTab, currentUserRole, unmarkTransmitterDead, markTransmitterDead, currentUser, currentUserPermissions } = useAppStore();
     const [isOpen, setIsOpen] = useState(false);
@@ -673,7 +683,18 @@ const TransmitterMarkerInner: React.FC<TransmitterMarkerProps> = ({
             position={[pos.lat, pos.lon]}
             icon={getStatusIcon(status)}
             eventHandlers={{
-                popupopen: () => {
+                click: (e) => {
+                    if (isMeasuring) {
+                        L.DomEvent.stopPropagation(e);
+                        e.target.closePopup();
+                        onMeasurePoint?.(pos.lat, pos.lon);
+                    }
+                },
+                popupopen: (e) => {
+                    if (isMeasuring) {
+                        e.target.closePopup();
+                        return;
+                    }
                     setIsOpen(true);
                     if (overlappingPositions.length > 1) {
                         setActiveTabMode('group');
@@ -694,10 +715,10 @@ const TransmitterMarkerInner: React.FC<TransmitterMarkerProps> = ({
                 permanent 
                 direction="top" 
                 offset={[0, -28]} 
-                className="!bg-transparent !border-0 !shadow-none !p-0 before:!hidden"
+                className="!bg-transparent !border-0 !shadow-none !p-0 !pointer-events-none before:!hidden"
             >
                 <div 
-                    className={`px-1.5 py-0 rounded-full shadow-sm text-xs font-bold flex items-center gap-1 ${ticketClass}`}
+                    className={`px-1.5 py-0 rounded-full shadow-sm text-xs font-bold flex items-center gap-1 pointer-events-none ${ticketClass}`}
                     style={{ fontFamily: "'Sakkal Majalla', sans-serif" }}
                 >
                     {isGroup ? (
@@ -710,6 +731,7 @@ const TransmitterMarkerInner: React.FC<TransmitterMarkerProps> = ({
                     )}
                 </div>
             </Tooltip>
+            {!isMeasuring && (
             <Popup closeButton={false} minWidth={240}>
                 {isOpen && (
                 <div className="p-1">
@@ -917,6 +939,7 @@ const TransmitterMarkerInner: React.FC<TransmitterMarkerProps> = ({
                 </div>
                 )}
             </Popup>
+            )}
         </Marker>
     );
 };
@@ -933,7 +956,8 @@ const TransmitterMarker = React.memo(TransmitterMarkerInner, (prevProps, nextPro
         prevProps.transmitters === nextProps.transmitters &&
         prevProps.birds === nextProps.birds &&
         prevProps.historyPaths === nextProps.historyPaths &&
-        prevProps.historyFixType === nextProps.historyFixType
+        prevProps.historyFixType === nextProps.historyFixType &&
+        prevProps.isMeasuring === nextProps.isMeasuring
     );
 });
 
@@ -987,6 +1011,8 @@ interface StaticTestClusterMarkerProps {
     timeZone: string;
     setSelectedTransmitterIds: (ids: string[]) => void;
     setShowHistory: (show: boolean) => void;
+    isMeasuring?: boolean;
+    onMeasurePoint?: (lat: number, lon: number) => void;
 }
 
 const StaticTestClusterMarker: React.FC<StaticTestClusterMarkerProps> = ({
@@ -995,27 +1021,29 @@ const StaticTestClusterMarker: React.FC<StaticTestClusterMarkerProps> = ({
     birds,
     timeZone,
     setSelectedTransmitterIds,
-    setShowHistory
+    setShowHistory,
+    isMeasuring = false,
+    onMeasurePoint
 }) => {
     const map = useMap();
     const count = cluster.positions.length;
 
     const clusterHtml = `
-        <div class="flex flex-col items-center cursor-pointer transition-transform hover:scale-105" style="font-family: 'Sakkal Majalla', sans-serif;">
-            <div class="px-3 py-0.5 rounded-full shadow-md text-xs font-extrabold bg-white text-slate-900 border-2 border-[#eab308] whitespace-nowrap flex items-center justify-center">
+        <div class="flex flex-col items-center" style="font-family: 'Sakkal Majalla', sans-serif; pointer-events: none;">
+            <div class="px-3 py-0.5 rounded-full shadow-md text-xs font-extrabold bg-white text-slate-900 border-2 border-[#eab308] whitespace-nowrap flex items-center justify-center" style="pointer-events: none;">
                 <span>${count} PTTs</span>
             </div>
-            <div class="-mt-1 flex flex-col items-center">
-                <svg width="24" height="28" viewBox="0 0 24 30" fill="none" xmlns="http://www.w3.org/2000/svg" class="drop-shadow-md">
-                    <path d="M12 0C5.37 0 0 5.37 0 12C0 21 12 30 12 30C12 30 24 21 24 12C24 5.37 18.63 0 12 0Z" fill="#eab308"/>
-                    <circle cx="12" cy="11" r="4" fill="white"/>
+            <div class="-mt-1 flex flex-col items-center" style="pointer-events: none;">
+                <svg width="24" height="28" viewBox="0 0 24 30" fill="none" xmlns="http://www.w3.org/2000/svg" class="drop-shadow-md" style="pointer-events: none;">
+                    <path d="M12 0C5.37 0 0 5.37 0 12C0 21 12 30 12 30C12 30 24 21 24 12C24 5.37 18.63 0 12 0Z" fill="#eab308" style="pointer-events: visiblePainted; cursor: pointer;"/>
+                    <circle cx="12" cy="11" r="4" fill="white" style="pointer-events: visiblePainted; cursor: pointer;"/>
                 </svg>
             </div>
         </div>
     `;
 
     const clusterIcon = L.divIcon({
-        className: 'custom-static-cluster-icon',
+        className: 'custom-static-cluster-icon hb-strict-icon',
         html: clusterHtml,
         iconSize: [80, 46],
         iconAnchor: [40, 46]
@@ -1028,15 +1056,28 @@ const StaticTestClusterMarker: React.FC<StaticTestClusterMarkerProps> = ({
             position={[cluster.lat, cluster.lon]}
             icon={clusterIcon}
             eventHandlers={{
-                click: () => {
+                click: (e) => {
+                    if (isMeasuring) {
+                        L.DomEvent.stopPropagation(e);
+                        e.target.closePopup();
+                        onMeasurePoint?.(cluster.lat, cluster.lon);
+                        return;
+                    }
                     if (map.getZoom() < 14) {
                         map.flyTo([cluster.lat, cluster.lon], Math.min(map.getZoom() + 3, 14));
                     }
                 },
-                popupopen: () => setIsOpen(true),
+                popupopen: (e) => {
+                    if (isMeasuring) {
+                        e.target.closePopup();
+                        return;
+                    }
+                    setIsOpen(true);
+                },
                 popupclose: () => setIsOpen(false)
             }}
         >
+            {!isMeasuring && (
             <Popup closeButton={false} minWidth={240}>
                 {isOpen && (
                 <div className="p-1" style={{ fontFamily: "'Sakkal Majalla', sans-serif" }}>
@@ -1080,6 +1121,7 @@ const StaticTestClusterMarker: React.FC<StaticTestClusterMarkerProps> = ({
                 </div>
                 )}
             </Popup>
+            )}
         </Marker>
     );
 };
@@ -1095,6 +1137,8 @@ interface StaticTestClusteredMarkersProps {
     isTrackingUser?: boolean;
     historyPaths?: any[];
     historyFixType?: string;
+    isMeasuring?: boolean;
+    onMeasurePoint?: (lat: number, lon: number) => void;
 }
 
 const StaticTestClusteredMarkers: React.FC<StaticTestClusteredMarkersProps> = ({
@@ -1107,7 +1151,9 @@ const StaticTestClusteredMarkers: React.FC<StaticTestClusteredMarkersProps> = ({
     setNavTarget,
     isTrackingUser,
     historyPaths = [],
-    historyFixType = 'All'
+    historyFixType = 'All',
+    isMeasuring = false,
+    onMeasurePoint
 }) => {
     const map = useMap();
     const [mapVersion, setMapVersion] = useState(0);
@@ -1173,6 +1219,8 @@ const StaticTestClusteredMarkers: React.FC<StaticTestClusteredMarkersProps> = ({
                             birds={birds}
                             historyPaths={historyPaths}
                             historyFixType={historyFixType}
+                            isMeasuring={isMeasuring}
+                            onMeasurePoint={onMeasurePoint}
                         />
                     );
                 }
@@ -1186,6 +1234,8 @@ const StaticTestClusteredMarkers: React.FC<StaticTestClusteredMarkersProps> = ({
                         timeZone={timeZone}
                         setSelectedTransmitterIds={setSelectedTransmitterIds}
                         setShowHistory={setShowHistory}
+                        isMeasuring={isMeasuring}
+                        onMeasurePoint={onMeasurePoint}
                     />
                 );
             })}
@@ -2848,6 +2898,8 @@ const LiveTrackingInner = () => {
                             birds={birds}
                             historyPaths={historyPaths}
                             historyFixType={historyFixType}
+                            isMeasuring={isMeasuring}
+                            onMeasurePoint={(lat, lon) => setMeasurePoints(prev => [...prev, L.latLng(lat, lon)])}
                         />
                     );
                 })
@@ -2869,6 +2921,8 @@ const LiveTrackingInner = () => {
                 isTrackingUser={isTrackingUser}
                 historyPaths={historyPaths}
                 historyFixType={historyFixType}
+                isMeasuring={isMeasuring}
+                onMeasurePoint={(lat, lon) => setMeasurePoints(prev => [...prev, L.latLng(lat, lon)])}
             />
 
 
@@ -2988,7 +3042,20 @@ const LiveTrackingInner = () => {
                     position={[camp.lat, camp.lon]}
                     icon={createCampIcon(camp.name)}
                     zIndexOffset={1200}
+                    eventHandlers={{
+                        click: (e) => {
+                            if (isMeasuring) {
+                                L.DomEvent.stopPropagation(e);
+                                e.target.closePopup();
+                                setMeasurePoints(prev => [...prev, L.latLng(camp.lat, camp.lon)]);
+                            }
+                        },
+                        popupopen: (e) => {
+                            if (isMeasuring) e.target.closePopup();
+                        }
+                    }}
                 >
+                    {!isMeasuring && (
                     <Popup className="camp-popup" minWidth={240}>
                         <div className="p-1 space-y-2.5" style={{ fontFamily: "'Sakkal Majalla', sans-serif" }}>
                             <div className="flex items-center gap-2.5 border-b border-gray-100 pb-2">
@@ -3050,6 +3117,7 @@ const LiveTrackingInner = () => {
                             </div>
                         </div>
                     </Popup>
+                    )}
                 </Marker>
             ))}
 
@@ -3079,8 +3147,10 @@ const LiveTrackingInner = () => {
                                 <Polyline
                                     key={`${track.id}-seg-${segIdx}`}
                                     positions={segLatLngs}
+                                    interactive={!isMeasuring}
                                     pathOptions={{ color: trackColor, weight: 3.5, opacity: 0.9 }}
                                 >
+                                    {!isMeasuring && (
                                     <Popup minWidth={210}>
                                         <div className="p-1 space-y-1.5 text-xs">
                                             <div className="flex items-center gap-2 font-bold text-gray-900 border-b border-gray-100 pb-1">
@@ -3101,6 +3171,7 @@ const LiveTrackingInner = () => {
                                             </button>
                                         </div>
                                     </Popup>
+                                    )}
                                 </Polyline>
                             );
                         })}
@@ -3128,7 +3199,17 @@ const LiveTrackingInner = () => {
                                 center={[wp.lat, wp.lon]}
                                 radius={5}
                                 pathOptions={{ color: '#ffffff', weight: 1.5, fillColor: trackColor, fillOpacity: 0.95 }}
+                                eventHandlers={{
+                                    click: (e) => {
+                                        if (isMeasuring) {
+                                            L.DomEvent.stopPropagation(e);
+                                            e.target.closePopup();
+                                            setMeasurePoints(prev => [...prev, L.latLng(wp.lat, wp.lon)]);
+                                        }
+                                    }
+                                }}
                             >
+                                {!isMeasuring && (
                                 <Popup>
                                     <div className="text-xs space-y-0.5">
                                         <div className="font-bold text-gray-900">{wp.name || `Waypoint ${wIdx + 1}`}</div>
@@ -3137,6 +3218,7 @@ const LiveTrackingInner = () => {
                                         <div className="font-mono text-[11px] text-gray-500">{wp.lat.toFixed(5)}, {wp.lon.toFixed(5)}</div>
                                     </div>
                                 </Popup>
+                                )}
                             </CircleMarker>
                         ))}
                     </React.Fragment>
