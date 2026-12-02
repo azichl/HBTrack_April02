@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import {
   Bot,
@@ -60,6 +60,15 @@ import {
   exportGpxAnalysisPdf,
 } from '../../services/aiReportExporter';
 
+import { CoverPage } from '../../../components/reports/CoverPage';
+import { ReportBookPage } from '../../types/multiReport';
+import {
+  QGIS_ZONE_PRESETS,
+  QgisZonePreset,
+  buildQgisPdfWithCover,
+} from '../../services/qgisPdfAssembler';
+import type { QgisZoneSpec } from '../../services/aiAssistantEngine';
+
 const LazyCustomMapProductionReport = React.lazy(() =>
   import('../../../components/reports/CustomMapProductionReport').then((m) => ({
     default: m.CustomMapProductionReport,
@@ -84,7 +93,26 @@ interface ChatMessage {
   rawUploadedTrack?: GarminTrack;
   fleetSummary?: FleetSummaryMetrics;
   mapFocus?: { lat: number; lon: number; zoom?: number; txId?: string };
-  qgisPdfResult?: { pttId: string; fileName: string; blobUrl: string; sizeKb: number };
+  qgisPdfResult?: {
+    pttId: string;
+    fileName: string;
+    blobUrl: string;
+    sizeKb: number;
+    zoneLabel?: string;
+    includedIds?: string[];
+  };
+  qgisPdfResults?: Array<{
+    pttId: string;
+    fileName: string;
+    blobUrl: string;
+    sizeKb: number;
+  }>;
+  qgisPromptConfig?: {
+    initialIds: string[];
+    zoneId?: QgisZonePreset['id'];
+    includeCover: boolean;
+    submitted?: boolean;
+  };
   pendingAction?: AiAppAction;
   actionStatus?: 'pending' | 'applying' | 'applied' | 'cancelled' | 'error';
   actionFeedback?: string;
@@ -141,6 +169,195 @@ const saveSafeAiSettings = (settings: AiModelSettings) => {
   }
 };
 
+interface QgisPromptConfigCardProps {
+  initialIds: string[];
+  defaultZoneId?: QgisZonePreset['id'];
+  defaultIncludeCover: boolean;
+  submitted?: boolean;
+  transmitters: any[];
+  onSubmit: (opts: {
+    ids: string[];
+    zone: QgisZoneSpec;
+    customZoneTitle?: string;
+    includeCover: boolean;
+    combinedBook: boolean;
+  }) => void;
+}
+
+const QgisPromptConfigCard: React.FC<QgisPromptConfigCardProps> = ({
+  initialIds,
+  defaultZoneId = 'almaty',
+  defaultIncludeCover,
+  submitted,
+  transmitters,
+  onSubmit,
+}) => {
+  const [idsInput, setIdsInput] = useState<string>(initialIds.join(', '));
+  const [zoneId, setZoneId] = useState<QgisZonePreset['id']>(defaultZoneId);
+  const [customZoneTitle, setCustomZoneTitle] = useState<string>('');
+  const [includeCover, setIncludeCover] = useState<boolean>(defaultIncludeCover);
+  const [combinedBook, setCombinedBook] = useState<boolean>(true);
+
+  const parsedIds = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          idsInput
+            .split(/[\s,;]+/)
+            .map((s) => s.replace(/^trans-/i, '').trim())
+            .filter(Boolean)
+        )
+      ),
+    [idsInput]
+  );
+
+  const handleAddIdFromSelect = (val: string) => {
+    if (!val) return;
+    const clean = val.replace(/^trans-/i, '').trim();
+    if (!parsedIds.includes(clean)) {
+      setIdsInput(parsedIds.length > 0 ? `${parsedIds.join(', ')}, ${clean}` : clean);
+    }
+  };
+
+  if (submitted) {
+    const selectedLabel =
+      zoneId === 'custom'
+        ? customZoneTitle.trim() || 'Custom Zone'
+        : QGIS_ZONE_PRESETS.find((z) => z.id === zoneId)?.label || zoneId;
+    return (
+      <div className="mt-2 pt-2 border-t border-slate-100 dark:border-slate-700 text-[11px] text-emerald-700 dark:text-emerald-300 font-semibold">
+        Started generation: {parsedIds.join(', ')} · {selectedLabel} · Cover: {includeCover ? 'ON' : 'OFF'}
+      </div>
+    );
+  }
+
+  return (
+    <div className="mt-2.5 pt-2.5 border-t border-slate-100 dark:border-slate-700 space-y-2.5">
+      <div>
+        <div className="flex items-center justify-between gap-2 mb-1">
+          <label className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+            Bird / PTT IDs (1 or multiple)
+          </label>
+          <select
+            value=""
+            onChange={(e) => handleAddIdFromSelect(e.target.value)}
+            className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-700 text-[10px] font-semibold text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-600 outline-none"
+          >
+            <option value="">+ Add ID</option>
+            {transmitters.map((t) => (
+              <option key={t.id} value={t.platform_id}>
+                {t.platform_id}
+              </option>
+            ))}
+          </select>
+        </div>
+        <input
+          type="text"
+          value={idsInput}
+          onChange={(e) => setIdsInput(e.target.value)}
+          placeholder="e.g. 43574, 284108, 284106"
+          className="w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-mono text-slate-800 dark:text-slate-100 outline-none focus:border-brand-500"
+        />
+      </div>
+
+      <div>
+        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mb-1">
+          Select Zone (for Cover & Reserve Layout)
+        </div>
+        <div className="flex flex-wrap gap-1">
+          {[...QGIS_ZONE_PRESETS, { id: 'custom' as const, label: 'Custom Zone', labelAr: 'منطقة مخصصة', category: 'custom' as const, coverTitle: 'Custom Tracking Report' }].map((z) => {
+            const active = zoneId === z.id;
+            return (
+              <button
+                key={z.id}
+                type="button"
+                onClick={() => setZoneId(z.id)}
+                className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition-colors ${
+                  active
+                    ? 'bg-brand-600 text-white border-brand-600'
+                    : 'bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                {z.label}
+              </button>
+            );
+          })}
+        </div>
+        {zoneId === 'custom' && (
+          <input
+            type="text"
+            value={customZoneTitle}
+            onChange={(e) => setCustomZoneTitle(e.target.value)}
+            placeholder="Custom Zone / Reserve cover title..."
+            className="mt-1.5 w-full px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-800 dark:text-slate-100 outline-none focus:border-brand-500"
+          />
+        )}
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <label className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={includeCover}
+            onChange={(e) => setIncludeCover(e.target.checked)}
+            className="rounded border-slate-300 text-brand-600 focus:ring-brand-500"
+          />
+          Include Cover Page
+        </label>
+
+        {parsedIds.length > 1 && (
+          <div className="flex items-center gap-1 bg-slate-100 dark:bg-slate-700/60 p-0.5 rounded-lg">
+            <button
+              type="button"
+              onClick={() => setCombinedBook(true)}
+              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                combinedBook ? 'bg-white dark:bg-slate-900 text-brand-600 shadow-sm' : 'text-slate-500'
+              }`}
+            >
+              Combined Book
+            </button>
+            <button
+              type="button"
+              onClick={() => setCombinedBook(false)}
+              className={`px-2 py-0.5 rounded text-[10px] font-bold ${
+                !combinedBook ? 'bg-white dark:bg-slate-900 text-brand-600 shadow-sm' : 'text-slate-500'
+              }`}
+            >
+              Separate PDFs
+            </button>
+          </div>
+        )}
+      </div>
+
+      <button
+        type="button"
+        disabled={parsedIds.length === 0}
+        onClick={() => {
+          const preset = QGIS_ZONE_PRESETS.find((z) => z.id === zoneId);
+          const zone: QgisZoneSpec =
+            zoneId === 'custom'
+              ? { id: 'custom', label: customZoneTitle.trim() || 'Custom Zone Report', category: 'custom' }
+              : {
+                  id: preset?.id || 'almaty',
+                  label: preset?.label || 'Almaty Zone',
+                  category: preset?.category || 'almaty',
+                };
+          onSubmit({
+            ids: parsedIds,
+            zone,
+            customZoneTitle: zoneId === 'custom' ? customZoneTitle.trim() : undefined,
+            includeCover,
+            combinedBook,
+          });
+        }}
+        className="w-full py-1.5 px-3 rounded-lg bg-brand-600 hover:bg-brand-700 disabled:opacity-40 text-white text-[11px] font-bold flex items-center justify-center gap-1.5 transition-colors"
+      >
+        Produce {parsedIds.length > 1 ? `${parsedIds.length} Map Reports PDF` : 'Map Report PDF'}
+      </button>
+    </div>
+  );
+};
+
 export const AiAssistantWidget: React.FC = () => {
   const {
     transmitters,
@@ -175,7 +392,36 @@ export const AiAssistantWidget: React.FC = () => {
   const [showKeyConfig, setShowKeyConfig] = useState(false);
   const [showRawKey, setShowRawKey] = useState(false);
   const [aiSettings, setAiSettings] = useState<AiModelSettings>(() => loadSafeAiSettings());
-  const [qgisPdfJob, setQgisPdfJob] = useState<{ targetId: string; jobKey: string } | null>(null);
+  const [qgisQueueJob, setQgisQueueJob] = useState<{
+    jobKey: string;
+    queue: string[];
+    currentIndex: number;
+    zone: QgisZoneSpec;
+    customZoneTitle?: string;
+    includeCover: boolean;
+    combinedBook: boolean;
+    completed: Array<{
+      pttId: string;
+      ringId?: string;
+      region?: string;
+      location?: string;
+      blob: Blob;
+      fileName: string;
+    }>;
+  } | null>(null);
+  const [qgisCoverRender, setQgisCoverRender] = useState<{
+    title: string;
+    issueDate: string;
+    pageCount: number;
+    pages: ReportBookPage[];
+    category: 'almaty' | 'zhezqazgan' | 'custom';
+    activeBirdId?: string;
+    activeBirdRegion?: string;
+    activeBirdLocation?: string;
+  } | null>(null);
+  const qgisCoverRef = useRef<HTMLDivElement | null>(null);
+  const [awaitingQgisZoneForIds, setAwaitingQgisZoneForIds] = useState<string[] | null>(null);
+  const [isFinalizingQgis, setIsFinalizingQgis] = useState(false);
   const envGeminiKey = ((import.meta as any).env?.VITE_GEMINI_API_KEY) || '';
 
   const activeProviderDef =
@@ -391,7 +637,7 @@ export const AiAssistantWidget: React.FC = () => {
     });
   };
 
-  const isWorking = isBusy || Boolean(qgisPdfJob);
+  const isWorking = isBusy || Boolean(qgisQueueJob) || isFinalizingQgis;
 
   const triggerBlobDownload = (url: string, fileName: string) => {
     const a = document.createElement('a');
@@ -412,7 +658,34 @@ export const AiAssistantWidget: React.FC = () => {
     );
   };
 
-  const startQgisPdfGeneration = (id: string) => {
+  const qgisQueueJobRef = useRef(qgisQueueJob);
+  qgisQueueJobRef.current = qgisQueueJob;
+
+  const normalizeZoneFromPreset = (
+    presetOrSpec: QgisZonePreset | QgisZoneSpec,
+    customTitle?: string
+  ): QgisZoneSpec => {
+    if (presetOrSpec.id === 'custom') {
+      const cleanCustom = (customTitle || presetOrSpec.label || 'Custom Zone Report').trim();
+      return { id: 'custom', label: cleanCustom, category: 'custom' };
+    }
+    return {
+      id: presetOrSpec.id,
+      label: presetOrSpec.label,
+      category: presetOrSpec.category,
+    };
+  };
+
+  const getCoverTitleForZone = (zone: QgisZoneSpec, customTitle?: string) => {
+    if (zone.id === 'custom') return (customTitle || zone.label || 'Houbara Tracking Report').trim();
+    const preset = QGIS_ZONE_PRESETS.find((p) => p.id === zone.id);
+    return preset?.coverTitle || 'Houbara Tracking Report';
+  };
+
+  const askWhichZoneForQgis = (
+    initialIds: string[],
+    opts?: { defaultZoneId?: QgisZonePreset['id']; includeCover?: boolean }
+  ) => {
     if (!hasManagePermission('reports')) {
       appendMessage({
         role: 'assistant',
@@ -420,53 +693,276 @@ export const AiAssistantWidget: React.FC = () => {
       });
       return;
     }
-    const cleanId = normalizePttId(id);
-    if (!cleanId) {
-      appendMessage({
-        role: 'assistant',
-        text: 'Please specify a Bird Ring or PTT ID (for example: `QGIS PDF 284108`).',
-      });
-      return;
-    }
-    setQgisPdfJob({ targetId: cleanId, jobKey: `${cleanId}-${Date.now()}` });
-  };
-
-  const handleAutoQgisReady = (result: { blob: Blob; fileName: string; pttId: string }) => {
-    const blobUrl = URL.createObjectURL(result.blob);
-    triggerBlobDownload(blobUrl, result.fileName);
-    const sizeKb = Math.max(1, Math.round(result.blob.size / 1024));
-    setQgisPdfJob(null);
+    const cleanIds = Array.from(new Set(initialIds.map((id) => normalizePttId(id)).filter(Boolean)));
+    setAwaitingQgisZoneForIds(cleanIds.length > 0 ? cleanIds : null);
+    const idSummary =
+      cleanIds.length > 0
+        ? ` for **${cleanIds.join(', ')}**`
+        : '';
     appendMessage({
       role: 'assistant',
-      text: `### QGIS Connect Map Report Ready — PTT \`${result.pttId}\`\nGenerated and downloaded **${result.fileName}** (${sizeKb} KB).`,
-      qgisPdfResult: {
-        pttId: result.pttId,
-        fileName: result.fileName,
-        blobUrl,
-        sizeKb,
+      text: `### Select Zone & Report Options\nWhich **Zone** would you like for this QGIS Map Report${idSummary}?\n\nYou can pick a zone below, add multiple Bird/PTT IDs, toggle the **Cover Page**, or simply reply with a zone name (e.g. \`Almaty\`, \`Zhezqazgan\`, \`Uzbekistan\`, \`El Bnoud\`).`,
+      qgisPromptConfig: {
+        initialIds: cleanIds,
+        zoneId: opts?.defaultZoneId || 'almaty',
+        includeCover: opts?.includeCover ?? true,
+        submitted: false,
       },
     });
   };
 
-  const handleAutoQgisError = (errMessage: string) => {
-    setQgisPdfJob(null);
+  const startQgisQueueJob = (options: {
+    ids: string[];
+    zone: QgisZoneSpec;
+    customZoneTitle?: string;
+    includeCover?: boolean;
+    combinedBook?: boolean;
+    sourceMsgId?: string;
+  }) => {
+    if (!hasManagePermission('reports')) {
+      appendMessage({
+        role: 'assistant',
+        text: 'Permission denied: your account does not have **Generate Reports** access to produce QGIS Map PDFs.',
+      });
+      return;
+    }
+    const queue = Array.from(new Set(options.ids.map((id) => normalizePttId(id)).filter(Boolean)));
+    if (queue.length === 0) {
+      appendMessage({
+        role: 'assistant',
+        text: 'Please specify at least one Bird Ring or PTT ID (for example: `43574` or `43574, 284108`).',
+      });
+      return;
+    }
+    if (options.sourceMsgId) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === options.sourceMsgId && m.qgisPromptConfig
+            ? { ...m, qgisPromptConfig: { ...m.qgisPromptConfig, submitted: true } }
+            : m
+        )
+      );
+    }
+    setAwaitingQgisZoneForIds(null);
+    setQgisQueueJob({
+      jobKey: `qgis-${Date.now()}`,
+      queue,
+      currentIndex: 0,
+      zone: normalizeZoneFromPreset(options.zone, options.customZoneTitle),
+      customZoneTitle: options.customZoneTitle,
+      includeCover: options.includeCover ?? true,
+      combinedBook: options.combinedBook ?? true,
+      completed: [],
+    });
+  };
+
+  const startQgisPdfGeneration = (id: string, zoneOverride?: QgisZoneSpec, includeCover = true) => {
+    if (!zoneOverride) {
+      askWhichZoneForQgis([id], { includeCover });
+      return;
+    }
+    startQgisQueueJob({
+      ids: [id],
+      zone: zoneOverride,
+      includeCover,
+      combinedBook: true,
+    });
+  };
+
+  const waitForNextFrame = () =>
+    new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 220)))
+    );
+
+  const finalizeQgisResults = async (
+    job: NonNullable<typeof qgisQueueJob>,
+    items: Array<{
+      pttId: string;
+      ringId?: string;
+      region?: string;
+      location?: string;
+      blob: Blob;
+      fileName: string;
+    }>
+  ) => {
+    setIsFinalizingQgis(true);
+    try {
+      const issueDate = new Date().toISOString().slice(0, 10);
+      const preset = QGIS_ZONE_PRESETS.find((p) => p.id === job.zone.id);
+      const zoneTitle = getCoverTitleForZone(job.zone, job.customZoneTitle);
+
+      const toCoverPages = (subset: typeof items): ReportBookPage[] =>
+        subset.map((it, idx) => ({
+          id: `qgis-page-${it.pttId}-${idx}`,
+          bookId: job.jobKey,
+          order: idx,
+          birdId: it.pttId,
+          birdLabel: it.pttId,
+          ringId: it.ringId || undefined,
+          region: it.region || preset?.regionHint || job.zone.label,
+          location: it.location || preset?.regionHint || '',
+          storagePath: '',
+          downloadUrl: '',
+          addedAt: Date.now(),
+        }));
+
+      if (job.combinedBook || items.length === 1) {
+        let finalBlob: Blob;
+        if (job.includeCover) {
+          const pages = toCoverPages(items);
+          setQgisCoverRender({
+            title: zoneTitle,
+            issueDate,
+            pageCount: items.length,
+            pages,
+            category: job.zone.category,
+            activeBirdId: items[0]?.pttId,
+            activeBirdRegion: pages[0]?.region,
+            activeBirdLocation: pages[0]?.location,
+          });
+          await waitForNextFrame();
+          finalBlob = await buildQgisPdfWithCover({
+            coverNode: qgisCoverRef.current,
+            reportBlobs: items.map((i) => i.blob),
+          });
+          setQgisCoverRender(null);
+        } else {
+          finalBlob = await buildQgisPdfWithCover({
+            coverNode: null,
+            reportBlobs: items.map((i) => i.blob),
+          });
+        }
+
+        const safeZoneSlug = job.zone.label.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_|_$/g, '');
+        const outFileName =
+          items.length === 1
+            ? `${issueDate}_${items[0].pttId}_${safeZoneSlug}_Tracking_report.pdf`
+            : `${issueDate}_${safeZoneSlug}_Multi_${items.length}_Tracking_reports.pdf`;
+        const blobUrl = URL.createObjectURL(finalBlob);
+        triggerBlobDownload(blobUrl, outFileName);
+        const sizeKb = Math.max(1, Math.round(finalBlob.size / 1024));
+        const idList = items.map((i) => `\`${i.pttId}\``).join(', ');
+        appendMessage({
+          role: 'assistant',
+          text: `### QGIS Connect Map Report${items.length > 1 ? 's' : ''} Ready\n- **ID(s):** ${idList}\n- **Zone:** ${job.zone.label}\n- **Cover Page:** ${job.includeCover ? 'Included' : 'Omitted'}\n- **File:** **${outFileName}** (${sizeKb} KB)`,
+          qgisPdfResult: {
+            pttId: items[0].pttId,
+            fileName: outFileName,
+            blobUrl,
+            sizeKb,
+            zoneLabel: job.zone.label,
+            includedIds: items.map((i) => i.pttId),
+          },
+        });
+      } else {
+        const safeZoneSlug = job.zone.label.replace(/[^a-zA-Z0-9_-]+/g, '_').replace(/^_|_$/g, '');
+        const outputs: Array<{ pttId: string; fileName: string; blobUrl: string; sizeKb: number }> = [];
+        for (const it of items) {
+          let singleBlob = it.blob;
+          if (job.includeCover) {
+            const pages = toCoverPages([it]);
+            setQgisCoverRender({
+              title: zoneTitle,
+              issueDate,
+              pageCount: 1,
+              pages,
+              category: job.zone.category,
+              activeBirdId: it.pttId,
+              activeBirdRegion: pages[0]?.region,
+              activeBirdLocation: pages[0]?.location,
+            });
+            await waitForNextFrame();
+            singleBlob = await buildQgisPdfWithCover({
+              coverNode: qgisCoverRef.current,
+              reportBlobs: [it.blob],
+            });
+          }
+          const outFileName = `${issueDate}_${it.pttId}_${safeZoneSlug}_Tracking_report.pdf`;
+          const blobUrl = URL.createObjectURL(singleBlob);
+          triggerBlobDownload(blobUrl, outFileName);
+          outputs.push({
+            pttId: it.pttId,
+            fileName: outFileName,
+            blobUrl,
+            sizeKb: Math.max(1, Math.round(singleBlob.size / 1024)),
+          });
+        }
+        setQgisCoverRender(null);
+        appendMessage({
+          role: 'assistant',
+          text: `### ${outputs.length} QGIS Connect Map Reports Ready (${job.zone.label})\nGenerated and downloaded **${outputs.length}** individual PDFs ${job.includeCover ? 'with Cover Pages' : 'without cover pages'}.`,
+          qgisPdfResults: outputs,
+        });
+      }
+    } catch (err: any) {
+      setQgisCoverRender(null);
+      appendMessage({
+        role: 'assistant',
+        text: `Failed while assembling Cover Page & QGIS Map PDF: ${err?.message || 'Unexpected error'}`,
+      });
+    } finally {
+      setIsFinalizingQgis(false);
+    }
+  };
+
+  const handleAutoQgisReady = useCallback(
+    (result: {
+      blob: Blob;
+      fileName: string;
+      pttId: string;
+      ringId?: string;
+      region?: string;
+      location?: string;
+    }) => {
+      const currentJob = qgisQueueJobRef.current;
+      if (!currentJob) return;
+      const nextCompleted = [
+        ...currentJob.completed,
+        {
+          pttId: result.pttId,
+          ringId: result.ringId,
+          region: result.region,
+          location: result.location,
+          blob: result.blob,
+          fileName: result.fileName,
+        },
+      ];
+      if (currentJob.currentIndex + 1 < currentJob.queue.length) {
+        setQgisQueueJob({
+          ...currentJob,
+          currentIndex: currentJob.currentIndex + 1,
+          completed: nextCompleted,
+        });
+      } else {
+        setQgisQueueJob(null);
+        void finalizeQgisResults(currentJob, nextCompleted);
+      }
+    },
+    []
+  );
+
+  const handleAutoQgisError = useCallback((errMessage: string) => {
+    setQgisQueueJob(null);
+    setQgisCoverRender(null);
     appendMessage({
       role: 'assistant',
       text: `Could not generate QGIS Connect PDF map report: ${errMessage}`,
     });
-  };
+  }, []);
 
   useEffect(() => {
-    if (!qgisPdfJob) return;
+    if (!qgisQueueJob) return;
+    const activeId = qgisQueueJob.queue[qgisQueueJob.currentIndex];
     const timer = setTimeout(() => {
-      setQgisPdfJob(null);
+      setQgisQueueJob(null);
+      setQgisCoverRender(null);
       appendMessage({
         role: 'assistant',
-        text: `Timed out while rendering QGIS Map Report for **${qgisPdfJob.targetId}**. You can open **QGIS Connect** directly and click **Export PDF**.`,
+        text: `Timed out while rendering QGIS Map Report for **${activeId}**. You can open **QGIS Connect** directly and click **Export PDF**.`,
       });
-    }, 30000);
+    }, 45000);
     return () => clearTimeout(timer);
-  }, [qgisPdfJob]);
+  }, [qgisQueueJob?.jobKey, qgisQueueJob?.currentIndex]);
 
   const executeAppAction = async (msgId: string, action: AiAppAction) => {
     const permKind = action.actionType === 'resolve_alerts' ? 'alerts' : 'db';
@@ -612,10 +1108,59 @@ export const AiAssistantWidget: React.FC = () => {
     setIsBusy(true);
 
     try {
+      // If assistant asked "Which zone?", accept direct natural-language zone replies (e.g. "Almaty", "Zhezqazgan", "Uzbekistan", "El Bnoud")
+      if (awaitingQgisZoneForIds && awaitingQgisZoneForIds.length > 0) {
+        const lower = raw.toLowerCase();
+        const looksLikeZoneReply =
+          /^(almaty|zhezqazgan|zhezkazgan|jezkazgan|uzbekistan|el\s*bnoud|auto|without\s*cover|no\s*cover|separate|combined)/i.test(lower) ||
+          /\b(almaty|zhezqazgan|zhezkazgan|jezkazgan|uzbekistan|el\s*bnoud|ألماتي|جيزكازغان|أوزبكستان|البنود)\b/i.test(lower);
+        if (looksLikeZoneReply && !/\b(delete|add|update|battery|alert|gpx|fleet)\b/i.test(lower)) {
+          const extraIds = (raw.match(/\b\d{4,7}\b/g) || []).filter((t) => !/^20\d{2}$/.test(t));
+          const mergedIds = Array.from(new Set([...awaitingQgisZoneForIds, ...extraIds]));
+          let replyZone: QgisZoneSpec = { id: 'almaty', label: 'Almaty Zone', category: 'almaty' };
+          if (/\b(zhezqazgan|zhezkazgan|jezkazgan|جيزكازغان)\b/i.test(lower)) {
+            replyZone = { id: 'zhezqazgan', label: 'Zhezqazgan Zone', category: 'zhezqazgan' };
+          } else if (/\b(uzbekistan|أوزبكستان)\b/i.test(lower)) {
+            replyZone = { id: 'uzbekistan', label: 'Uzbekistan Zone', category: 'custom' };
+          } else if (/\b(el\s*bnoud|bnoud|البنود)\b/i.test(lower)) {
+            replyZone = { id: 'el_bnoud', label: 'El Bnoud Zone', category: 'custom' };
+          } else if (/\b(auto)\b/i.test(lower)) {
+            replyZone = { id: 'auto', label: 'Auto (Bird Region)', category: 'custom' };
+          }
+          const wantsNoCover = /\b(without\s*cover|no\s*cover|skip\s*cover)\b/i.test(lower);
+          const wantsSeparate = /\b(separate|individual)\b/i.test(lower);
+          startQgisQueueJob({
+            ids: mergedIds,
+            zone: replyZone,
+            includeCover: !wantsNoCover,
+            combinedBook: !wantsSeparate,
+          });
+          return;
+        }
+      }
+
       const intent = parseAiIntent(raw, { transmitters, birds, garminTracks });
 
-      if (intent.type === 'generate_qgis_pdf' && intent.platformId) {
-        startQgisPdfGeneration(intent.platformId);
+      if (intent.type === 'generate_qgis_pdf') {
+        const requestedIds =
+          intent.platformIds && intent.platformIds.length > 0
+            ? intent.platformIds
+            : intent.platformId
+              ? [intent.platformId]
+              : [];
+        if (intent.qgisZone && requestedIds.length > 0) {
+          startQgisQueueJob({
+            ids: requestedIds,
+            zone: intent.qgisZone,
+            includeCover: intent.includeCover ?? true,
+            combinedBook: !/\b(separate|individual)\b/i.test(raw),
+          });
+        } else {
+          askWhichZoneForQgis(requestedIds, {
+            defaultZoneId: intent.qgisZone?.id || 'almaty',
+            includeCover: intent.includeCover ?? true,
+          });
+        }
         return;
       }
 
@@ -1401,6 +1946,23 @@ export const AiAssistantWidget: React.FC = () => {
                 </div>
               )}
 
+              {/* Interactive QGIS Zone / Multi-ID / Cover Selector */}
+              {msg.qgisPromptConfig && (
+                <QgisPromptConfigCard
+                  initialIds={msg.qgisPromptConfig.initialIds}
+                  defaultZoneId={msg.qgisPromptConfig.zoneId}
+                  defaultIncludeCover={msg.qgisPromptConfig.includeCover}
+                  submitted={msg.qgisPromptConfig.submitted}
+                  transmitters={transmitters}
+                  onSubmit={(opts) =>
+                    startQgisQueueJob({
+                      ...opts,
+                      sourceMsgId: msg.id,
+                    })
+                  }
+                />
+              )}
+
               {/* QGIS Connect PDF Map Report Result Card */}
               {msg.qgisPdfResult && (
                 <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-700 flex flex-wrap gap-1.5">
@@ -1424,6 +1986,22 @@ export const AiAssistantWidget: React.FC = () => {
                   >
                     Open in QGIS Studio
                   </button>
+                </div>
+              )}
+
+              {/* Multiple Individual QGIS PDF Results */}
+              {msg.qgisPdfResults && msg.qgisPdfResults.length > 0 && (
+                <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-700 flex flex-wrap gap-1.5">
+                  {msg.qgisPdfResults.map((res) => (
+                    <button
+                      key={res.fileName}
+                      type="button"
+                      onClick={() => triggerBlobDownload(res.blobUrl, res.fileName)}
+                      className="px-2 py-1 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-[10px] font-bold flex items-center gap-1"
+                    >
+                      <Download size={10} /> {res.pttId} ({res.sizeKb} KB)
+                    </button>
+                  ))}
                 </div>
               )}
 
@@ -1527,9 +2105,11 @@ export const AiAssistantWidget: React.FC = () => {
           <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 px-2">
             <Loader2 size={14} className="animate-spin text-brand-600" />
             <span>
-              {qgisPdfJob
-                ? `Rendering QGIS Connect Map Report PDF for ${qgisPdfJob.targetId}...`
-                : 'Analyzing telemetry & generating insights...'}
+              {qgisQueueJob
+                ? `Rendering QGIS Connect Map Report PDF (${qgisQueueJob.currentIndex + 1}/${qgisQueueJob.queue.length}: ${qgisQueueJob.queue[qgisQueueJob.currentIndex]})...`
+                : isFinalizingQgis
+                  ? 'Rendering Official Cover Page & assembling PDF...'
+                  : 'Analyzing telemetry & generating insights...'}
             </span>
           </div>
         )}
@@ -1537,7 +2117,7 @@ export const AiAssistantWidget: React.FC = () => {
       </div>
 
       {/* Off-screen QGIS Connect Map Report Renderer (active only during AI PDF job) */}
-      {qgisPdfJob && (
+      {qgisQueueJob && (
         <div
           aria-hidden="true"
           style={{
@@ -1554,8 +2134,8 @@ export const AiAssistantWidget: React.FC = () => {
         >
           <React.Suspense fallback={null}>
             <LazyCustomMapProductionReport
-              key={qgisPdfJob.jobKey}
-              autoGenerateForId={qgisPdfJob.targetId}
+              key={`${qgisQueueJob.jobKey}-${qgisQueueJob.currentIndex}-${qgisQueueJob.queue[qgisQueueJob.currentIndex]}`}
+              autoGenerateForId={qgisQueueJob.queue[qgisQueueJob.currentIndex]}
               onAutoPdfReady={handleAutoQgisReady}
               onAutoPdfError={handleAutoQgisError}
             />
@@ -1563,10 +2143,41 @@ export const AiAssistantWidget: React.FC = () => {
         </div>
       )}
 
+      {/* Off-screen Official CoverPage Renderer (active briefly while assembling PDF cover) */}
+      {qgisCoverRender && (
+        <div
+          aria-hidden="true"
+          style={{
+            position: 'fixed',
+            left: '-12000px',
+            top: 0,
+            width: '1122px',
+            height: '885px',
+            overflow: 'hidden',
+            pointerEvents: 'none',
+            zIndex: -1,
+          }}
+        >
+          <CoverPage
+            ref={qgisCoverRef}
+            title={qgisCoverRender.title}
+            issueDate={qgisCoverRender.issueDate}
+            pageCount={qgisCoverRender.pageCount}
+            pages={qgisCoverRender.pages}
+            category={qgisCoverRender.category}
+            language="en"
+            activeBirdId={qgisCoverRender.activeBirdId}
+            activeBirdRegion={qgisCoverRender.activeBirdRegion}
+            activeBirdLocation={qgisCoverRender.activeBirdLocation}
+            isEditable={false}
+          />
+        </div>
+      )}
+
       {/* Quick Prompt Suggestions */}
       <div className="px-3 py-1.5 bg-white dark:bg-slate-900 border-t border-slate-100 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto scrollbar-hide shrink-0">
         {[
-          { label: 'QGIS PDF', prompt: `QGIS PDF ${selectedPtt || '244289'}` },
+          { label: 'QGIS PDF', prompt: selectedPtt ? `QGIS PDF ${selectedPtt}` : 'Produce QGIS map reports' },
           { label: 'Fleet Summary', prompt: 'Show fleet summary' },
           { label: 'Low Battery', prompt: 'Show low battery transmitters' },
           { label: 'Active Alerts', prompt: 'Show active alerts' },

@@ -315,5 +315,20 @@ describe('aiAssistantEngine', () => {
     expect(delGpx.type).toBe('app_action');
     expect(delGpx.appAction?.actionType).toBe('delete_gpx');
     expect(delGpx.appAction?.gpxTrackId).toBe('gpx-m36-road');
+
+    const multiQgis = parseAiIntent('Produce QGIS map reports for 43574, 284108 in Almaty', ctx);
+    expect(multiQgis.type).toBe('generate_qgis_pdf');
+    expect(multiQgis.platformIds).toEqual(['43574', '284108']);
+    expect(multiQgis.qgisZone?.id).toBe('almaty');
+    expect(multiQgis.includeCover).toBeUndefined();
+
+    const zhezNoCover = parseAiIntent('Send map report 284108 Zhezqazgan without cover', ctx);
+    expect(zhezNoCover.type).toBe('generate_qgis_pdf');
+    expect(zhezNoCover.qgisZone?.id).toBe('zhezqazgan');
+    expect(zhezNoCover.includeCover).toBe(false);
+
+    const promptNoId = parseAiIntent('Produce QGIS map reports', ctx);
+    expect(promptNoId.type).toBe('generate_qgis_pdf');
+    expect(promptNoId.platformIds).toEqual([]);
   });
 });

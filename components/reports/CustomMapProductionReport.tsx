@@ -786,7 +786,14 @@ export interface ReportThemeColors {
 export interface CustomMapProductionReportProps {
   onBack?: () => void;
   autoGenerateForId?: string;
-  onAutoPdfReady?: (result: { blob: Blob; fileName: string; pttId: string }) => void;
+  onAutoPdfReady?: (result: {
+    blob: Blob;
+    fileName: string;
+    pttId: string;
+    ringId?: string;
+    region?: string;
+    location?: string;
+  }) => void;
   onAutoPdfError?: (errorMessage: string) => void;
 }
 
@@ -1106,8 +1113,39 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
 
   // Single unified ReportSubject feeding all blocks (§1)
   const [reportSubject, setReportSubject] = useState<ReportSubject>(() =>
-    resolveReportSubject('244289', birds, transmitters, reportLanguage)
+    resolveReportSubject(initialPtt, birds, transmitters, reportLanguage)
   );
+
+  // Keep reportSubject & bird metadata synchronized whenever selectedPttId, fleet data, or language changes
+  const lastSubjectSyncKeyRef = useRef<string>('');
+  const lastMetadataResetPttRef = useRef<string>(initialPtt);
+  useEffect(() => {
+    const targetPtt = selectedPttId || initialPtt;
+    const subject = resolveReportSubject(targetPtt, birds, transmitters, reportLanguage);
+    const syncKey = `${targetPtt}|${birds.length}|${transmitters.length}|${reportLanguage}|${subject.display.birdId}|${subject.display.ringNumber}|${subject.status}`;
+    if (lastSubjectSyncKeyRef.current !== syncKey) {
+      lastSubjectSyncKeyRef.current = syncKey;
+      setReportSubject(subject);
+    }
+
+    if (lastMetadataResetPttRef.current !== targetPtt) {
+      lastMetadataResetPttRef.current = targetPtt;
+      const savedForTarget = loadReportConfigForId(targetPtt);
+      if (!savedForTarget) {
+        const rawSex = String(subject.bird?.sex || '').trim().toUpperCase();
+        const mappedGender = rawSex === 'M' || rawSex === 'MALE' ? 'ذكر' : rawSex === 'F' || rawSex === 'FEMALE' ? 'أنثى' : '';
+        setCustomMetadata(prev => ({
+          ...prev,
+          birdRing: subject.display.ringNumber || 'NA',
+          species: subject.bird?.species || prev.species,
+          gender: mappedGender || prev.gender,
+          birdStatus: subject.status || prev.birdStatus,
+          regionName: '',
+          frequency: (subject.active as any)?.frequency ? String((subject.active as any).frequency) : prev.frequency,
+        }));
+      }
+    }
+  }, [selectedPttId, initialPtt, birds, transmitters, reportLanguage]);
 
   const [mapLabels, setMapLabels] = useState<MapLabel[]>(() => {
     try {
@@ -1247,7 +1285,21 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        if (parsed.customMetadata) setCustomMetadata(parsed.customMetadata);
+        if (parsed.customMetadata) {
+          const isExplicitTarget = Boolean(autoGenerateForId) || Boolean(exportedMapView?.transmitterId) || (selectedPttId && selectedPttId !== '244289');
+          if (isExplicitTarget) {
+            // Only apply global org/footer branding — never overwrite another bird's identity/region with stale 244289 metadata
+            setCustomMetadata(prev => ({
+              ...prev,
+              agencyNameAr: parsed.customMetadata.agencyNameAr ?? prev.agencyNameAr,
+              agencyNameEn: parsed.customMetadata.agencyNameEn ?? prev.agencyNameEn,
+              footerLeft: parsed.customMetadata.footerLeft ?? prev.footerLeft,
+              footerRight: parsed.customMetadata.footerRight ?? prev.footerRight,
+            }));
+          } else {
+            setCustomMetadata(parsed.customMetadata);
+          }
+        }
         if (parsed.logoLeftUrl) setLogoLeftUrl(parsed.logoLeftUrl);
         if (parsed.logoLeftHeight) setLogoLeftHeight(parsed.logoLeftHeight);
         if (parsed.logoLeftWidth) setLogoLeftWidth(parsed.logoLeftWidth);
@@ -3912,6 +3964,18 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     }
   }, [autoGenerateForId, transmitters, birds, selectedPttId]);
 
+  const latestAutoMetaRef = useRef<{ ringId?: string; region?: string; location?: string }>({});
+  useEffect(() => {
+    const cleanRing = reportSubject.display.ringNumber && reportSubject.display.ringNumber !== 'NA'
+      ? reportSubject.display.ringNumber
+      : (customMetadata.birdRing && customMetadata.birdRing !== 'NA' ? customMetadata.birdRing : undefined);
+    latestAutoMetaRef.current = {
+      ringId: cleanRing,
+      region: currentRegionValue,
+      location: currentLocationValue,
+    };
+  }, [reportSubject.display.ringNumber, customMetadata.birdRing, currentRegionValue, currentLocationValue]);
+
   // Headless automated QGIS PDF generation when invoked from AI Assistant
   useEffect(() => {
     if (!autoGenerateForId || !onAutoPdfReady) return;
@@ -3925,6 +3989,11 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     let cancelled = false;
     const run = async () => {
       try {
+        if (!loadReportConfigForId(targetPtt)) {
+          setFitKey((k) => k + 1);
+          await new Promise((r) => setTimeout(r, 350));
+          if (cancelled) return;
+        }
         if (mapInstance) mapInstance.invalidateSize();
         await new Promise((r) => setTimeout(r, 900));
         if (cancelled) return;
@@ -3937,6 +4006,9 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
           blob,
           fileName: `${getExportFileName()}.pdf`,
           pttId: targetPtt,
+          ringId: latestAutoMetaRef.current.ringId,
+          region: latestAutoMetaRef.current.region,
+          location: latestAutoMetaRef.current.location,
         });
       } catch (err: any) {
         if (!cancelled) {

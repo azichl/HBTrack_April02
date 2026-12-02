@@ -45,9 +45,18 @@ export interface AiAppAction {
   payload: Record<string, any>;
 }
 
+export interface QgisZoneSpec {
+  id: 'almaty' | 'zhezqazgan' | 'uzbekistan' | 'el_bnoud' | 'auto' | 'custom';
+  label: string;
+  category: 'almaty' | 'zhezqazgan' | 'custom';
+}
+
 export interface ParsedAiIntent {
   type: AiIntentType;
   platformId?: string;
+  platformIds?: string[];
+  qgisZone?: QgisZoneSpec;
+  includeCover?: boolean;
   gpxTrackNameOrId?: string;
   campId?: string;
   startDate: Date;
@@ -614,18 +623,80 @@ export function parseAiIntent(
   // Format preference
   let format: ParsedAiIntent['format'] = 'summary';
   if (/\b(excel|xlsx|spreadsheet|csv)\b/i.test(lower)) format = 'excel';
-  else if (/\b(qgis|map\s*report|map\s*pdf|carte|خريطة)\b/i.test(lower)) format = 'qgis';
+  else if (/\b(qgis|map\s*report|map\s*reports|map\s*pdf|carte|خريطة)\b/i.test(lower)) format = 'qgis';
   else if (/\b(pdf|print|document)\b/i.test(lower)) format = 'pdf';
 
+  // Extract all matching Bird/PTT IDs in prompt order (supports multiple comma/space separated IDs)
+  const extractedPlatformIds: string[] = [];
+  const pushPlatformId = (id: string) => {
+    const clean = normalizePttId(id);
+    if (clean && !extractedPlatformIds.includes(clean)) {
+      extractedPlatformIds.push(clean);
+    }
+  };
+  const allDigitTokens = prompt.match(/\b\d{4,7}\b/g) || [];
+  for (const tok of allDigitTokens) {
+    if (/^20\d{2}$/.test(tok)) continue; // skip calendar years like 2024..2026
+    const norm = normalizePttId(tok);
+    const knownTx = context.transmitters.find((t) => normalizePttId(t.platform_id) === norm);
+    if (knownTx || !matchedPlatformId || allDigitTokens.length > 1) {
+      pushPlatformId(norm);
+    }
+  }
+  const ringMatches = prompt.match(/\b[A-Z]{1,4}[-_]\d{2,4}[-_]\d{1,5}\b/gi) || [];
+  for (const rTok of ringMatches) {
+    const bird = context.birds.find((b) => String(b.ring_id || '').toLowerCase() === rTok.toLowerCase());
+    if (bird) {
+      const linkedTx = context.transmitters.find(
+        (t) => t.bird_id === bird.id || t.id === bird.assigned_transmitter_id
+      );
+      if (linkedTx) pushPlatformId(linkedTx.platform_id);
+    }
+  }
+  if (matchedPlatformId) pushPlatformId(matchedPlatformId);
+  const finalPlatformIds =
+    extractedPlatformIds.length > 0
+      ? extractedPlatformIds
+      : matchedPlatformId
+        ? [matchedPlatformId]
+        : [];
+
+  // Detect optional zone & cover preference in QGIS map requests
+  let detectedZone: QgisZoneSpec | undefined;
+  if (/\b(almaty|ألماتي|الماتي)\b/i.test(lower)) {
+    detectedZone = { id: 'almaty', label: 'Almaty Zone', category: 'almaty' };
+  } else if (/\b(zhezqazgan|zhezkazgan|jezkazgan|جيزكازغان)\b/i.test(lower)) {
+    detectedZone = { id: 'zhezqazgan', label: 'Zhezqazgan Zone', category: 'zhezqazgan' };
+  } else if (/\b(uzbekistan|navoiy|kyzylkum|أوزبكستان)\b/i.test(lower)) {
+    detectedZone = { id: 'uzbekistan', label: 'Uzbekistan Zone', category: 'custom' };
+  } else if (/\b(el\s*bnoud|bnoud|algeria|البنود)\b/i.test(lower)) {
+    detectedZone = { id: 'el_bnoud', label: 'El Bnoud Zone', category: 'custom' };
+  } else if (/\b(auto\s*zone|bird\s*region)\b/i.test(lower)) {
+    detectedZone = { id: 'auto', label: 'Auto (Bird Region)', category: 'custom' };
+  }
+
+  const wantsNoCover = /\b(without\s*cover|no\s*cover|skip\s*cover|بدون\s*غلاف)\b/i.test(lower);
+  const wantsCover = wantsNoCover
+    ? false
+    : /\b(with\s*cover|cover\s*page|cover|غلاف)\b/i.test(lower)
+      ? true
+      : undefined;
+
+  const explicitlyQgisPhrase =
+    /\b(qgis|map\s*report|map\s*reports|map\s*pdf|carte|خريطة)\b/i.test(lower) ||
+    (/\b(produce|send|make|generate|create)\b/i.test(lower) && /\b(map|qgis)\b/i.test(lower));
+
   const wantsQgisMapReport =
-    Boolean(matchedPlatformId) &&
-    (/\b(qgis|map\s*report|map\s*pdf|carte|خريطة)\b/i.test(lower) ||
-      (/\b(produce|send|make|generate|create)\b/i.test(lower) && /\b(map|qgis)\b/i.test(lower)));
+    (finalPlatformIds.length > 0 && explicitlyQgisPhrase) ||
+    (explicitlyQgisPhrase && !/\b(gpx|garmin|fleet)\b/i.test(lower));
 
   if (wantsQgisMapReport) {
     return {
       type: 'generate_qgis_pdf',
-      platformId: matchedPlatformId,
+      platformId: finalPlatformIds[0] || matchedPlatformId,
+      platformIds: finalPlatformIds,
+      qgisZone: detectedZone,
+      includeCover: wantsCover,
       format: 'qgis',
       startDate,
       endDate,
