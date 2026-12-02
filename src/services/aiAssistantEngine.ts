@@ -868,43 +868,185 @@ export function formatFleetSummaryMarkdown(f: FleetSummaryMetrics): string {
   return lines.join('\n');
 }
 
+export type AiProviderId =
+  | 'gemini'
+  | 'openai'
+  | 'anthropic'
+  | 'deepseek'
+  | 'openrouter'
+  | 'custom';
+
+export interface AiProviderDefinition {
+  id: AiProviderId;
+  label: string;
+  defaultBaseUrl: string;
+  defaultModels: string[];
+}
+
+export const AI_PROVIDERS: AiProviderDefinition[] = [
+  {
+    id: 'gemini',
+    label: 'Google Gemini',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    defaultModels: ['gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-2.0-flash'],
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    defaultModels: ['gpt-4o', 'gpt-4o-mini', 'gpt-4.1', 'o3-mini'],
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic Claude',
+    defaultBaseUrl: 'https://api.anthropic.com/v1',
+    defaultModels: ['claude-sonnet-4-20250514', 'claude-3-7-sonnet-latest', 'claude-3-5-haiku-latest'],
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    defaultBaseUrl: 'https://api.deepseek.com',
+    defaultModels: ['deepseek-chat', 'deepseek-reasoner'],
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    defaultBaseUrl: 'https://openrouter.ai/api/v1',
+    defaultModels: ['google/gemini-2.5-flash', 'openai/gpt-4o', 'anthropic/claude-sonnet-4'],
+  },
+  {
+    id: 'custom',
+    label: 'Custom (OpenAI API)',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    defaultModels: [],
+  },
+];
+
+export interface AiModelSettings {
+  activeProvider: AiProviderId;
+  keys: Partial<Record<AiProviderId, string>>;
+  models: Partial<Record<AiProviderId, string>>;
+  customBaseUrl?: string;
+}
+
+const SYSTEM_ANALYST_PROMPT = `You are the RAF Tracking AI Analyst for the External Reserves Office (Asian Houbara Satellite Tracking & Field Operations).
+Respond concisely in clear markdown (same language as the user's request — English, Arabic, or French).
+Strictly rely ONLY on the telemetry facts provided below. Never invent coordinates, bird IDs, dates, or battery numbers not present in the facts. Give actionable ecological or operational insights (migration direction, stopovers, battery/mortality risk, field patrol coverage).`;
+
+export async function enhanceWithAiProvider(params: {
+  provider: AiProviderId;
+  apiKey: string;
+  model?: string;
+  baseUrl?: string;
+  userQuestion: string;
+  factualSummary: string;
+}): Promise<string> {
+  const { provider, apiKey, model, baseUrl, userQuestion, factualSummary } = params;
+  const providerDef = AI_PROVIDERS.find((p) => p.id === provider) || AI_PROVIDERS[0];
+  const resolvedModel = (model || providerDef.defaultModels[0] || '').trim();
+  const promptBody = `USER REQUEST:\n${userQuestion}\n\nVERIFIED TELEMETRY FACTS:\n${factualSummary}`;
+
+  if (provider === 'gemini') {
+    const geminiModel = resolvedModel || 'gemini-2.5-flash';
+    const root = (baseUrl || providerDef.defaultBaseUrl).replace(/\/+$/, '');
+    const endpoint = `${root}/models/${encodeURIComponent(geminiModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: `${SYSTEM_ANALYST_PROMPT}\n\n${promptBody}` }],
+          },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error?.message || `Gemini HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+    if (!text) throw new Error('Empty response from Gemini API.');
+    return text;
+  }
+
+  if (provider === 'anthropic') {
+    const root = (baseUrl || providerDef.defaultBaseUrl).replace(/\/+$/, '');
+    const res = await fetch(`${root}/messages`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      body: JSON.stringify({
+        model: resolvedModel || 'claude-sonnet-4-20250514',
+        max_tokens: 1024,
+        system: SYSTEM_ANALYST_PROMPT,
+        messages: [{ role: 'user', content: promptBody }],
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.error?.message || `Anthropic HTTP ${res.status}`);
+    }
+    const data = await res.json();
+    const text = Array.isArray(data.content)
+      ? data.content.map((c: any) => c?.text || '').join('').trim()
+      : '';
+    if (!text) throw new Error('Empty response from Anthropic API.');
+    return text;
+  }
+
+  // OpenAI-compatible providers (openai, deepseek, openrouter, custom)
+  if (!resolvedModel) {
+    throw new Error('Model name is required for custom provider.');
+  }
+  const rawBase = (baseUrl || providerDef.defaultBaseUrl).replace(/\/+$/, '');
+  const endpoint = rawBase.endsWith('/chat/completions')
+    ? rawBase
+    : `${rawBase}/chat/completions`;
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify({
+      model: resolvedModel,
+      messages: [
+        { role: 'system', content: SYSTEM_ANALYST_PROMPT },
+        { role: 'user', content: promptBody },
+      ],
+      temperature: 0.3,
+    }),
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error?.message || `${providerDef.label} HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  const text = data.choices?.[0]?.message?.content;
+  if (!text) throw new Error(`Empty response from ${providerDef.label}.`);
+  return text;
+}
+
 export async function enhanceWithGemini(params: {
   apiKey: string;
   userQuestion: string;
   factualSummary: string;
   model?: 'gemini-2.5-flash' | 'gemini-2.5-pro';
 }): Promise<string> {
-  const { apiKey, userQuestion, factualSummary, model = 'gemini-2.5-flash' } = params;
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
-  const systemInstruction = `You are the RAF Tracking AI Analyst for the External Reserves Office (Asian Houbara Satellite Tracking & Field Operations).
-Respond concisely in clear markdown (same language as the user's request — English, Arabic, or French).
-Strictly rely ONLY on the telemetry facts provided below. Never invent coordinates, bird IDs, dates, or battery numbers not present in the facts. Give actionable ecological or operational insights (migration direction, stopovers, battery/mortality risk, field patrol coverage).`;
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: `${systemInstruction}\n\nUSER REQUEST:\n${userQuestion}\n\nVERIFIED TELEMETRY FACTS:\n${factualSummary}`,
-            },
-          ],
-        },
-      ],
-    }),
+  return enhanceWithAiProvider({
+    provider: 'gemini',
+    apiKey: params.apiKey,
+    model: params.model || 'gemini-2.5-flash',
+    userQuestion: params.userQuestion,
+    factualSummary: params.factualSummary,
   });
-
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error(err.error?.message || `Gemini HTTP ${res.status}`);
-  }
-
-  const data = await res.json();
-  const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!text) throw new Error('Empty response from Gemini API.');
-  return text;
 }

@@ -1,8 +1,10 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
+  AI_PROVIDERS,
   analyzeBirdTrackMetrics,
   analyzeGarminTrackMetrics,
   buildFleetSummary,
+  enhanceWithAiProvider,
   formatBirdAnalysisMarkdown,
   formatGpxAnalysisMarkdown,
   parseAiIntent,
@@ -205,5 +207,66 @@ describe('aiAssistantEngine', () => {
     expect(summary.criticalBatteryTransmitters.map((t) => t.platformId)).toContain('283698');
     expect(summary.criticalBatteryTransmitters.map((t) => t.platformId)).not.toContain('242091');
     expect(summary.fixesLast24h).toBe(1);
+  });
+
+  it('routes AI enhancement across Gemini, OpenAI, Anthropic, and Custom providers', async () => {
+    expect(AI_PROVIDERS.map((p) => p.id)).toEqual([
+      'gemini',
+      'openai',
+      'anthropic',
+      'deepseek',
+      'openrouter',
+      'custom',
+    ]);
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+
+    // OpenAI
+    fetchSpy.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: 'OpenAI insight' } }] }),
+    } as any);
+    const oaRes = await enhanceWithAiProvider({
+      provider: 'openai',
+      apiKey: 'sk-test',
+      model: 'gpt-4o',
+      userQuestion: 'Analyze bird',
+      factualSummary: 'Facts',
+    });
+    expect(oaRes).toBe('OpenAI insight');
+    expect(fetchSpy.mock.calls[0][0]).toBe('https://api.openai.com/v1/chat/completions');
+
+    // Anthropic
+    fetchSpy.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ content: [{ text: 'Claude insight' }] }),
+    } as any);
+    const claudeRes = await enhanceWithAiProvider({
+      provider: 'anthropic',
+      apiKey: 'sk-ant-test',
+      model: 'claude-sonnet-4-20250514',
+      userQuestion: 'Analyze bird',
+      factualSummary: 'Facts',
+    });
+    expect(claudeRes).toBe('Claude insight');
+    expect(fetchSpy.mock.calls[1][0]).toBe('https://api.anthropic.com/v1/messages');
+
+    // Custom baseUrl
+    fetchSpy.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ choices: [{ message: { content: 'Custom Groq insight' } }] }),
+    } as any);
+    const customRes = await enhanceWithAiProvider({
+      provider: 'custom',
+      apiKey: 'gsk-test',
+      model: 'llama-3.3-70b-versatile',
+      baseUrl: 'https://api.groq.com/openai/v1',
+      userQuestion: 'Analyze bird',
+      factualSummary: 'Facts',
+    });
+    expect(customRes).toBe('Custom Groq insight');
+    expect(fetchSpy.mock.calls[2][0]).toBe('https://api.groq.com/openai/v1/chat/completions');
+
+    fetchSpy.mockRestore();
   });
 });

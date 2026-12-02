@@ -3,7 +3,10 @@ import ReactMarkdown from 'react-markdown';
 import {
   Bot,
   Calendar,
+  Check,
   Download,
+  Eye,
+  EyeOff,
   FileSpreadsheet,
   FileText,
   KeyRound,
@@ -31,11 +34,14 @@ import {
   normalizePttId,
 } from '../../../utils/formatting';
 import {
+  AI_PROVIDERS,
+  AiModelSettings,
+  AiProviderId,
   analyzeBirdTrackMetrics,
   analyzeGarminTrackMetrics,
   BirdTrackAnalysis,
   buildFleetSummary,
-  enhanceWithGemini,
+  enhanceWithAiProvider,
   findNearestFieldCamp,
   FleetSummaryMetrics,
   formatBirdAnalysisMarkdown,
@@ -73,17 +79,51 @@ interface ChatMessage {
   mapFocus?: { lat: number; lon: number; zoom?: number; txId?: string };
 }
 
-const getSafeLocalKey = (): string => {
+const SETTINGS_STORAGE_KEY = 'raf_ai_model_settings';
+
+const loadSafeAiSettings = (): AiModelSettings => {
+  const defaults: AiModelSettings = {
+    activeProvider: 'gemini',
+    keys: {},
+    models: {
+      gemini: 'gemini-2.5-flash',
+      openai: 'gpt-4o',
+      anthropic: 'claude-sonnet-4-20250514',
+      deepseek: 'deepseek-chat',
+      openrouter: 'google/gemini-2.5-flash',
+      custom: '',
+    },
+    customBaseUrl: 'https://api.openai.com/v1',
+  };
   try {
-    return localStorage.getItem('gemini_api_key') || '';
+    const legacyGeminiKey = localStorage.getItem('gemini_api_key') || '';
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        activeProvider: parsed.activeProvider || 'gemini',
+        keys: {
+          ...(legacyGeminiKey ? { gemini: legacyGeminiKey } : {}),
+          ...(parsed.keys || {}),
+        },
+        models: { ...defaults.models, ...(parsed.models || {}) },
+        customBaseUrl: parsed.customBaseUrl || defaults.customBaseUrl,
+      };
+    }
+    if (legacyGeminiKey) {
+      defaults.keys.gemini = legacyGeminiKey;
+    }
   } catch {
-    return '';
+    // ignore storage restriction
   }
+  return defaults;
 };
 
-const setSafeLocalKey = (val: string) => {
+const saveSafeAiSettings = (settings: AiModelSettings) => {
   try {
-    if (val.trim()) localStorage.setItem('gemini_api_key', val.trim());
+    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    const gemKey = (settings.keys.gemini || '').trim();
+    if (gemKey) localStorage.setItem('gemini_api_key', gemKey);
     else localStorage.removeItem('gemini_api_key');
   } catch {
     // ignore storage restriction
@@ -108,9 +148,25 @@ export const AiAssistantWidget: React.FC = () => {
   const [isOpen, setIsOpen] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false);
   const [showKeyConfig, setShowKeyConfig] = useState(false);
-  const [localApiKey, setLocalApiKey] = useState<string>(() => getSafeLocalKey());
-  const envApiKey = ((import.meta as any).env?.VITE_GEMINI_API_KEY) || '';
-  const activeGeminiKey = envApiKey || localApiKey;
+  const [showRawKey, setShowRawKey] = useState(false);
+  const [aiSettings, setAiSettings] = useState<AiModelSettings>(() => loadSafeAiSettings());
+  const envGeminiKey = ((import.meta as any).env?.VITE_GEMINI_API_KEY) || '';
+
+  const activeProviderDef =
+    AI_PROVIDERS.find((p) => p.id === aiSettings.activeProvider) || AI_PROVIDERS[0];
+  const activeApiKey =
+    (aiSettings.keys[aiSettings.activeProvider] || '').trim() ||
+    (aiSettings.activeProvider === 'gemini' ? envGeminiKey : '');
+  const activeModelName =
+    (aiSettings.models[aiSettings.activeProvider] || activeProviderDef.defaultModels[0] || '').trim();
+
+  const updateAiSettings = (updater: (prev: AiModelSettings) => AiModelSettings) => {
+    setAiSettings((prev) => {
+      const next = updater(prev);
+      saveSafeAiSettings(next);
+      return next;
+    });
+  };
 
   const [quickTab, setQuickTab] = useState<QuickToolTab>('bird');
   const [selectedPtt, setSelectedPtt] = useState<string>('');
@@ -204,15 +260,18 @@ export const AiAssistantWidget: React.FC = () => {
 
     const baseMd = formatBirdAnalysisMarkdown(analysis);
     let finalText = baseMd;
-    if (activeGeminiKey && analysis.totalFixes > 0) {
+    if (activeApiKey && analysis.totalFixes > 0) {
       try {
-        finalText = await enhanceWithGemini({
-          apiKey: activeGeminiKey,
+        finalText = await enhanceWithAiProvider({
+          provider: aiSettings.activeProvider,
+          apiKey: activeApiKey,
+          model: activeModelName,
+          baseUrl: aiSettings.activeProvider === 'custom' ? aiSettings.customBaseUrl : undefined,
           userQuestion: userLabel || `Analyze bird track PTT ${pid} from ${startDate.toISOString().slice(0, 10)} to ${endDate.toISOString().slice(0, 10)}.`,
           factualSummary: baseMd,
         });
-      } catch {
-        finalText = baseMd;
+      } catch (aiErr: any) {
+        finalText = `${baseMd}\n\n> *${activeProviderDef.label} unavailable (${aiErr?.message || 'API error'}). Showing verified telemetry calculations.*`;
       }
     }
 
@@ -270,15 +329,18 @@ export const AiAssistantWidget: React.FC = () => {
     const baseMd = formatGpxAnalysisMarkdown(analysis);
 
     let finalText = baseMd;
-    if (activeGeminiKey) {
+    if (activeApiKey) {
       try {
-        finalText = await enhanceWithGemini({
-          apiKey: activeGeminiKey,
+        finalText = await enhanceWithAiProvider({
+          provider: aiSettings.activeProvider,
+          apiKey: activeApiKey,
+          model: activeModelName,
+          baseUrl: aiSettings.activeProvider === 'custom' ? aiSettings.customBaseUrl : undefined,
           userQuestion: userLabel || `Analyze Garmin GPX track "${analysis.name}".`,
           factualSummary: baseMd,
         });
-      } catch {
-        finalText = baseMd;
+      } catch (aiErr: any) {
+        finalText = `${baseMd}\n\n> *${activeProviderDef.label} unavailable (${aiErr?.message || 'API error'}). Showing verified telemetry calculations.*`;
       }
     }
 
@@ -439,15 +501,18 @@ export const AiAssistantWidget: React.FC = () => {
       const fleet = buildFleetSummary({ transmitters, birds, alerts, positions });
       const factual = formatFleetSummaryMarkdown(fleet);
       let replyText = factual;
-      if (activeGeminiKey && intent.type === 'general_qa') {
+      if (activeApiKey && intent.type === 'general_qa') {
         try {
-          replyText = await enhanceWithGemini({
-            apiKey: activeGeminiKey,
+          replyText = await enhanceWithAiProvider({
+            provider: aiSettings.activeProvider,
+            apiKey: activeApiKey,
+            model: activeModelName,
+            baseUrl: aiSettings.activeProvider === 'custom' ? aiSettings.customBaseUrl : undefined,
             userQuestion: raw,
             factualSummary: `${factual}\n\nLoaded Garmin GPX tracks: ${garminTracks.map((g) => `${g.name} (${g.distanceKm} km)`).join(', ') || 'None'}`,
           });
-        } catch {
-          replyText = `${factual}\n\n*Tip: Mention a PTT ID + dates (e.g. "Analyze 284108 last 14 days"), a Garmin GPX name, or ask to "Make PDF report".*`;
+        } catch (aiErr: any) {
+          replyText = `${factual}\n\n> *${activeProviderDef.label} unavailable (${aiErr?.message || 'API error'}).*\n\n*Tip: Mention a PTT ID + dates (e.g. "Analyze 284108 last 14 days"), a Garmin GPX name, or ask to "Make PDF report".*`;
         }
       } else if (intent.type === 'general_qa') {
         replyText = `${factual}\n\n*Tip: You can ask me things like **"Analyze 284108 from 2026-11-01 to 2026-11-30"**, **"Analyze Garmin GPX"**, **"Make PDF report for 284108"**, or **"Show low battery transmitters"**.*`;
@@ -607,12 +672,14 @@ export const AiAssistantWidget: React.FC = () => {
               <span>RAF AI Assistant</span>
               <span
                 className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
-                  activeGeminiKey
+                  activeApiKey
                     ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
                     : 'bg-brand-500/20 text-brand-200 border border-brand-400/40'
                 }`}
               >
-                {activeGeminiKey ? 'Gemini AI + Telemetry' : 'Smart Telemetry Engine'}
+                {activeApiKey
+                  ? `${activeProviderDef.label.replace('Google ', '').replace('Anthropic ', '').replace(' (OpenAI API)', '')} · ${activeModelName || 'Custom'}`
+                  : 'Smart Telemetry Engine'}
               </span>
             </div>
             <p className="text-[10px] text-slate-400">Tracks, Garmin GPX &amp; Instant Reports</p>
@@ -620,18 +687,16 @@ export const AiAssistantWidget: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-1">
-          {!envApiKey && (
-            <button
-              type="button"
-              onClick={() => setShowKeyConfig((v) => !v)}
-              className={`p-1.5 rounded-lg transition-colors ${
-                showKeyConfig ? 'bg-brand-500 text-slate-950' : 'text-slate-300 hover:bg-slate-800'
-              }`}
-              title="Configure Gemini API Key (Optional)"
-            >
-              <KeyRound size={15} />
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => setShowKeyConfig((v) => !v)}
+            className={`p-1.5 rounded-lg transition-colors ${
+              showKeyConfig ? 'bg-brand-500 text-slate-950' : 'text-slate-300 hover:bg-slate-800'
+            }`}
+            title="AI Models & API Keys"
+          >
+            <KeyRound size={15} />
+          </button>
           <button
             type="button"
             onClick={() => setIsExpanded((v) => !v)}
@@ -668,23 +733,151 @@ export const AiAssistantWidget: React.FC = () => {
         </div>
       </div>
 
-      {/* Optional Gemini Key Panel */}
-      {showKeyConfig && !envApiKey && (
-        <div className="px-3 py-2.5 bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-xs shrink-0 space-y-1.5">
+      {/* AI Provider, Model & API Key Configuration Panel */}
+      {showKeyConfig && (
+        <div className="px-3 py-2.5 bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-xs shrink-0 space-y-2">
           <div className="flex items-center justify-between font-bold text-slate-700 dark:text-slate-200">
-            <span>Optional Gemini API Key</span>
-            <span className="text-[10px] font-normal text-slate-500">Telemetry works even without key</span>
+            <span>AI Provider &amp; API Keys</span>
+            <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
+              Telemetry works even without key
+            </span>
           </div>
-          <input
-            type="password"
-            value={localApiKey}
-            onChange={(e) => {
-              setLocalApiKey(e.target.value);
-              setSafeLocalKey(e.target.value);
-            }}
-            placeholder="Paste Gemini API key (shared with AI Predictions)..."
-            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs outline-none focus:ring-2 focus:ring-brand-500"
-          />
+
+          {/* Provider Switcher Chips */}
+          <div className="flex flex-wrap gap-1">
+            {AI_PROVIDERS.map((prov) => {
+              const isCurrent = aiSettings.activeProvider === prov.id;
+              const hasKey =
+                Boolean((aiSettings.keys[prov.id] || '').trim()) ||
+                (prov.id === 'gemini' && Boolean(envGeminiKey));
+              return (
+                <button
+                  key={prov.id}
+                  type="button"
+                  onClick={() =>
+                    updateAiSettings((prev) => ({
+                      ...prev,
+                      activeProvider: prov.id as AiProviderId,
+                    }))
+                  }
+                  className={`px-2 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 border transition-colors ${
+                    isCurrent
+                      ? 'bg-slate-900 text-white border-slate-900 dark:bg-brand-600 dark:border-brand-500'
+                      : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-600 hover:border-brand-400'
+                  }`}
+                >
+                  {hasKey && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
+                  <span>{prov.label.replace('Google ', '').replace('Anthropic ', '').replace(' (OpenAI API)', '')}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Model Selection / Custom Model Input */}
+          <div className="flex items-center gap-1.5">
+            {activeProviderDef.defaultModels.length > 0 && (
+              <select
+                value={
+                  activeProviderDef.defaultModels.includes(activeModelName)
+                    ? activeModelName
+                    : '__custom__'
+                }
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === '__custom__') return;
+                  updateAiSettings((prev) => ({
+                    ...prev,
+                    models: { ...prev.models, [aiSettings.activeProvider]: val },
+                  }));
+                }}
+                className="w-40 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px] font-semibold text-slate-800 dark:text-slate-100"
+              >
+                {activeProviderDef.defaultModels.map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+                <option value="__custom__">Custom model...</option>
+              </select>
+            )}
+            <input
+              type="text"
+              value={aiSettings.models[aiSettings.activeProvider] ?? activeModelName}
+              onChange={(e) => {
+                const val = e.target.value;
+                updateAiSettings((prev) => ({
+                  ...prev,
+                  models: { ...prev.models, [aiSettings.activeProvider]: val },
+                }));
+              }}
+              placeholder="Model ID (e.g. gpt-4o, claude-sonnet-4...)"
+              className="flex-1 min-w-0 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px] text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-brand-500"
+            />
+          </div>
+
+          {/* Base URL for Custom OpenAI-compatible provider */}
+          {aiSettings.activeProvider === 'custom' && (
+            <input
+              type="text"
+              value={aiSettings.customBaseUrl || ''}
+              onChange={(e) => {
+                const val = e.target.value;
+                updateAiSettings((prev) => ({ ...prev, customBaseUrl: val }));
+              }}
+              placeholder="Base URL (e.g. https://api.groq.com/openai/v1 or http://localhost:11434/v1)"
+              className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px] text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-brand-500"
+            />
+          )}
+
+          {/* API Key Input with Show/Hide, Clear, and Done */}
+          <div className="flex items-center gap-1.5">
+            <div className="relative flex-1 min-w-0">
+              <input
+                type={showRawKey ? 'text' : 'password'}
+                value={aiSettings.keys[aiSettings.activeProvider] || ''}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  updateAiSettings((prev) => ({
+                    ...prev,
+                    keys: { ...prev.keys, [aiSettings.activeProvider]: val },
+                  }));
+                }}
+                placeholder={`Paste ${activeProviderDef.label} API key...`}
+                className="w-full pl-2.5 pr-8 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-brand-500"
+              />
+              <button
+                type="button"
+                onClick={() => setShowRawKey((v) => !v)}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                title={showRawKey ? 'Hide key' : 'Show key'}
+              >
+                {showRawKey ? <EyeOff size={13} /> : <Eye size={13} />}
+              </button>
+            </div>
+            {(aiSettings.keys[aiSettings.activeProvider] || '').length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  updateAiSettings((prev) => ({
+                    ...prev,
+                    keys: { ...prev.keys, [aiSettings.activeProvider]: '' },
+                  }))
+                }
+                className="px-2 py-1.5 rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50 hover:bg-red-100 dark:bg-red-900/20 text-red-600 dark:text-red-300 text-[11px] font-bold"
+                title="Clear saved key for this provider"
+              >
+                Clear
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowKeyConfig(false)}
+              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1"
+              title="Done"
+            >
+              <Check size={12} /> Save
+            </button>
+          </div>
         </div>
       )}
 
