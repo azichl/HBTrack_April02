@@ -1,0 +1,1065 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import {
+  Bot,
+  Calendar,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  KeyRound,
+  Loader2,
+  MapPin,
+  Maximize2,
+  Minimize2,
+  Paperclip,
+  Radio,
+  Route,
+  Send,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useAppStore } from '../../../store/appStore';
+import { FIXED_FIELD_CAMPS } from '../../../constants';
+import {
+  getHistoricalPositions,
+  hydrateGarminTrackChunks,
+} from '../../../services/firestoreService';
+import { GarminTrack, parseGpxFile } from '../../../utils/gpxParser';
+import {
+  findBirdForTransmitter,
+  normalizePttId,
+} from '../../../utils/formatting';
+import {
+  analyzeBirdTrackMetrics,
+  analyzeGarminTrackMetrics,
+  BirdTrackAnalysis,
+  buildFleetSummary,
+  enhanceWithGemini,
+  findNearestFieldCamp,
+  FleetSummaryMetrics,
+  formatBirdAnalysisMarkdown,
+  formatFleetSummaryMarkdown,
+  formatGpxAnalysisMarkdown,
+  GarminTrackAnalysis,
+  parseAiIntent,
+} from '../../services/aiAssistantEngine';
+import {
+  exportBirdTrackExcel,
+  exportBirdTrackPdf,
+  exportFleetReportExcel,
+  exportFleetReportPdf,
+  exportGpxAnalysisExcel,
+  exportGpxAnalysisPdf,
+} from '../../services/aiReportExporter';
+
+type QuickToolTab = 'bird' | 'gpx' | 'report';
+
+interface ChatMetricBadge {
+  label: string;
+  value: string;
+}
+
+interface ChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestamp: string;
+  metrics?: ChatMetricBadge[];
+  birdAnalysis?: BirdTrackAnalysis;
+  gpxAnalysis?: GarminTrackAnalysis;
+  rawUploadedTrack?: GarminTrack;
+  fleetSummary?: FleetSummaryMetrics;
+  mapFocus?: { lat: number; lon: number; zoom?: number; txId?: string };
+}
+
+const getSafeLocalKey = (): string => {
+  try {
+    return localStorage.getItem('gemini_api_key') || '';
+  } catch {
+    return '';
+  }
+};
+
+const setSafeLocalKey = (val: string) => {
+  try {
+    if (val.trim()) localStorage.setItem('gemini_api_key', val.trim());
+    else localStorage.removeItem('gemini_api_key');
+  } catch {
+    // ignore storage restriction
+  }
+};
+
+export const AiAssistantWidget: React.FC = () => {
+  const {
+    transmitters,
+    birds,
+    positions,
+    alerts,
+    garminTracks,
+    addGarminTrack,
+    setActiveTab,
+    setQgisConnectActiveTab,
+    setSharedMapCenter,
+    setSharedMapZoom,
+    setSelectedTransmitterIds,
+  } = useAppStore();
+
+  const [isOpen, setIsOpen] = useState(false);
+  const [isExpanded, setIsExpanded] = useState(false);
+  const [showKeyConfig, setShowKeyConfig] = useState(false);
+  const [localApiKey, setLocalApiKey] = useState<string>(() => getSafeLocalKey());
+  const envApiKey = ((import.meta as any).env?.VITE_GEMINI_API_KEY) || '';
+  const activeGeminiKey = envApiKey || localApiKey;
+
+  const [quickTab, setQuickTab] = useState<QuickToolTab>('bird');
+  const [selectedPtt, setSelectedPtt] = useState<string>('');
+  const [startDateStr, setStartDateStr] = useState<string>(() => {
+    const d = new Date();
+    d.setDate(d.getDate() - 30);
+    return d.toISOString().slice(0, 10);
+  });
+  const [endDateStr, setEndDateStr] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [selectedGpxId, setSelectedGpxId] = useState<string>('');
+  const [reportScope, setReportScope] = useState<'fleet' | 'bird' | 'gpx'>('fleet');
+
+  const [inputText, setInputText] = useState('');
+  const [isBusy, setIsBusy] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const scrollEndRef = useRef<HTMLDivElement>(null);
+
+  const [messages, setMessages] = useState<ChatMessage[]>(() => [
+    {
+      id: 'welcome',
+      role: 'assistant',
+      timestamp: new Date().toISOString(),
+      text: `Hello! I am your **RAF Tracking AI Assistant**.\n\nI can:\n- **Analyze a bird track** over any date range (distance, bearing, GPS vs Doppler, stopovers, camp distance)\n- **Analyze any Garmin GPX track** (or upload a \`.gpx\` file right here)\n- **Generate PDF / Excel reports** or jump to **QGIS Map Reports**\n- Check **low batteries, mortality alerts, and field camps**`,
+    },
+  ]);
+
+  // Default PTT and GPX selections
+  const sortedTransmitters = useMemo(() => {
+    return [...transmitters]
+      .filter((t) => normalizePttId(t.platform_id) !== '36130')
+      .sort((a, b) => String(a.platform_id).localeCompare(String(b.platform_id)));
+  }, [transmitters]);
+
+  useEffect(() => {
+    if (!selectedPtt && sortedTransmitters.length > 0) {
+      setSelectedPtt(normalizePttId(sortedTransmitters[0].platform_id));
+    }
+  }, [selectedPtt, sortedTransmitters]);
+
+  useEffect(() => {
+    if (!selectedGpxId && garminTracks.length > 0) {
+      setSelectedGpxId(garminTracks[0].id);
+    }
+  }, [selectedGpxId, garminTracks]);
+
+  useEffect(() => {
+    scrollEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages, isOpen]);
+
+  const appendMessage = (msg: Omit<ChatMessage, 'id' | 'timestamp'>) => {
+    setMessages((prev) => [
+      ...prev,
+      {
+        ...msg,
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: new Date().toISOString(),
+      },
+    ]);
+  };
+
+  const applyDatePreset = (days: number) => {
+    const end = new Date();
+    const start = new Date();
+    start.setDate(end.getDate() - days);
+    setStartDateStr(start.toISOString().slice(0, 10));
+    setEndDateStr(end.toISOString().slice(0, 10));
+  };
+
+  const runBirdTrackAnalysis = async (
+    platformId: string,
+    startDate: Date,
+    endDate: Date,
+    userLabel?: string,
+    autoExportFormat?: 'pdf' | 'excel' | 'qgis'
+  ) => {
+    const pid = normalizePttId(platformId);
+    const tx = transmitters.find((t) => normalizePttId(t.platform_id) === pid);
+    const bird = findBirdForTransmitter(birds, tx?.bird_id);
+
+    const hist = await getHistoricalPositions([pid], startDate, endDate).catch(() => []);
+    const liveMatches = positions.filter((p) => normalizePttId(p.transmitter_id) === pid);
+    const analysis = analyzeBirdTrackMetrics({
+      platformId: pid,
+      rawFixes: [...hist, ...liveMatches],
+      transmitter: tx,
+      bird,
+      alerts,
+      startDate,
+      endDate,
+    });
+
+    const baseMd = formatBirdAnalysisMarkdown(analysis);
+    let finalText = baseMd;
+    if (activeGeminiKey && analysis.totalFixes > 0) {
+      try {
+        finalText = await enhanceWithGemini({
+          apiKey: activeGeminiKey,
+          userQuestion: userLabel || `Analyze bird track PTT ${pid} from ${startDate.toISOString().slice(0, 10)} to ${endDate.toISOString().slice(0, 10)}.`,
+          factualSummary: baseMd,
+        });
+      } catch {
+        finalText = baseMd;
+      }
+    }
+
+    if (autoExportFormat === 'pdf') {
+      exportBirdTrackPdf(analysis, finalText);
+    } else if (autoExportFormat === 'excel') {
+      exportBirdTrackExcel(analysis);
+    } else if (autoExportFormat === 'qgis') {
+      setSelectedTransmitterIds([pid]);
+      setQgisConnectActiveTab('reports');
+      setActiveTab('QGIS Connect');
+    }
+
+    const metrics: ChatMetricBadge[] = [
+      { label: 'Fixes', value: String(analysis.totalFixes) },
+      { label: 'Path', value: `${analysis.totalPathKm} km` },
+      { label: 'Net', value: `${analysis.netDisplacementKm} km` },
+      { label: 'GPS', value: `${analysis.gpsPercent}%` },
+    ];
+
+    appendMessage({
+      role: 'assistant',
+      text: autoExportFormat && autoExportFormat !== 'qgis'
+        ? `${finalText}\n\n*Downloaded ${autoExportFormat.toUpperCase()} report for PTT ${pid}.*`
+        : finalText,
+      metrics,
+      birdAnalysis: analysis,
+      mapFocus: analysis.endFix
+        ? { lat: analysis.endFix.lat, lon: analysis.endFix.lon, zoom: 11, txId: pid }
+        : undefined,
+    });
+  };
+
+  const runGarminTrackAnalysis = async (
+    trackOrId: GarminTrack | string,
+    userLabel?: string,
+    autoExportFormat?: 'pdf' | 'excel',
+    isUnsavedUpload = false
+  ) => {
+    let targetTrack: GarminTrack | undefined =
+      typeof trackOrId === 'string'
+        ? garminTracks.find((t) => t.id === trackOrId)
+        : trackOrId;
+
+    if (!targetTrack) {
+      appendMessage({
+        role: 'assistant',
+        text: 'No Garmin GPX tracks are loaded yet. Upload a `.gpx` file using the paperclip icon below or in **GIS Features**.',
+      });
+      return;
+    }
+
+    targetTrack = await hydrateGarminTrackChunks(targetTrack);
+    const analysis = analyzeGarminTrackMetrics(targetTrack);
+    const baseMd = formatGpxAnalysisMarkdown(analysis);
+
+    let finalText = baseMd;
+    if (activeGeminiKey) {
+      try {
+        finalText = await enhanceWithGemini({
+          apiKey: activeGeminiKey,
+          userQuestion: userLabel || `Analyze Garmin GPX track "${analysis.name}".`,
+          factualSummary: baseMd,
+        });
+      } catch {
+        finalText = baseMd;
+      }
+    }
+
+    if (autoExportFormat === 'pdf') exportGpxAnalysisPdf(analysis, finalText);
+    else if (autoExportFormat === 'excel') exportGpxAnalysisExcel(analysis);
+
+    const focusCoord = analysis.endCoord || analysis.startCoord;
+    appendMessage({
+      role: 'assistant',
+      text: autoExportFormat
+        ? `${finalText}\n\n*Downloaded ${autoExportFormat.toUpperCase()} report for **${analysis.name}**.*`
+        : finalText,
+      metrics: [
+        { label: 'Ground', value: `${analysis.totalGroundDistanceKm} km` },
+        { label: 'Segments', value: String(analysis.segmentCount) },
+        { label: 'Points', value: String(analysis.pointCount) },
+        { label: 'Waypoints', value: String(analysis.waypointCount) },
+      ],
+      gpxAnalysis: analysis,
+      rawUploadedTrack: isUnsavedUpload ? targetTrack : undefined,
+      mapFocus: focusCoord ? { lat: focusCoord[0], lon: focusCoord[1], zoom: 11 } : undefined,
+    });
+  };
+
+  const handlePromptSubmit = async (promptOverride?: string) => {
+    const raw = (promptOverride ?? inputText).trim();
+    if (!raw || isBusy) return;
+    if (!promptOverride) setInputText('');
+
+    appendMessage({ role: 'user', text: raw });
+    setIsBusy(true);
+
+    try {
+      const intent = parseAiIntent(raw, { transmitters, birds, garminTracks });
+
+      if (intent.type === 'analyze_bird' && intent.platformId) {
+        await runBirdTrackAnalysis(intent.platformId, intent.startDate, intent.endDate, raw);
+        return;
+      }
+
+      if (intent.type === 'analyze_gpx') {
+        await runGarminTrackAnalysis(intent.gpxTrackNameOrId || '', raw);
+        return;
+      }
+
+      if (intent.type === 'generate_report') {
+        const exportFmt =
+          intent.format === 'excel' || intent.format === 'pdf' || intent.format === 'qgis'
+            ? intent.format
+            : 'pdf';
+
+        if (intent.isGpxReport && (intent.gpxTrackNameOrId || garminTracks[0])) {
+          await runGarminTrackAnalysis(
+            intent.gpxTrackNameOrId || garminTracks[0],
+            raw,
+            exportFmt === 'excel' ? 'excel' : 'pdf'
+          );
+          return;
+        }
+        if (intent.platformId) {
+          await runBirdTrackAnalysis(intent.platformId, intent.startDate, intent.endDate, raw, exportFmt);
+          return;
+        }
+        // Fleet report
+        const fleet = buildFleetSummary({ transmitters, birds, alerts, positions });
+        const md = formatFleetSummaryMarkdown(fleet);
+        if (exportFmt === 'excel') exportFleetReportExcel(fleet, transmitters);
+        else if (exportFmt === 'qgis') {
+          setQgisConnectActiveTab('reports');
+          setActiveTab('QGIS Connect');
+        } else {
+          exportFleetReportPdf(fleet, md);
+        }
+        appendMessage({
+          role: 'assistant',
+          text:
+            exportFmt === 'qgis'
+              ? `${md}\n\n*Opened **QGIS Connect → Map Reports**.*`
+              : `${md}\n\n*Downloaded Fleet **${exportFmt.toUpperCase()}** report.*`,
+          fleetSummary: fleet,
+          metrics: [
+            { label: 'Active', value: String(fleet.activeCount) },
+            { label: 'Total', value: String(fleet.totalTransmitters) },
+            { label: 'Alerts', value: String(fleet.activeAlertsCount) },
+          ],
+        });
+        return;
+      }
+
+      if (intent.type === 'low_battery') {
+        const fleet = buildFleetSummary({ transmitters, birds, alerts, positions });
+        const critLines = fleet.criticalBatteryTransmitters.map(
+          (t) => `- **PTT \`${t.platformId}\`**: **${t.voltage.toFixed(2)} V** (Critical · ${t.status})`
+        );
+        const lowLines = fleet.lowBatteryTransmitters.map(
+          (t) => `- **PTT \`${t.platformId}\`**: **${t.voltage.toFixed(2)} V** (Low · ${t.status})`
+        );
+        const text =
+          critLines.length === 0 && lowLines.length === 0
+            ? '### Battery Health\nAll active transmitters with reported voltage are healthy (**≥ 3.80 V**).'
+            : `### Low & Critical Battery Units\n${[...critLines, ...lowLines].join('\n')}`;
+        appendMessage({
+          role: 'assistant',
+          text,
+          metrics: [
+            { label: 'Critical (<3.6V)', value: String(fleet.criticalBatteryTransmitters.length) },
+            { label: 'Low (3.6-3.79V)', value: String(fleet.lowBatteryTransmitters.length) },
+          ],
+        });
+        return;
+      }
+
+      if (intent.type === 'alerts_summary') {
+        const activeList = alerts
+          .filter((a) => a.type !== 'ticket_created' && a.status === 'active')
+          .slice(0, 8);
+        const text =
+          activeList.length === 0
+            ? '### Active Alerts\nNo active telemetry anomalies right now.'
+            : `### Active Alerts (${activeList.length})\n${activeList
+                .map((a) => `- **[${a.severity.toUpperCase()}]** PTT \`${a.transmitter_id}\`: ${a.message}`)
+                .join('\n')}`;
+        appendMessage({
+          role: 'assistant',
+          text,
+          metrics: [{ label: 'Active Alerts', value: String(activeList.length) }],
+        });
+        return;
+      }
+
+      if (intent.type === 'camp_query') {
+        if (intent.campId) {
+          const camp = FIXED_FIELD_CAMPS.find((c) => c.id === intent.campId);
+          if (camp) {
+            const nearbyCount = transmitters.filter((t: any) => {
+              const near = findNearestFieldCamp(Number(t.lat ?? t.latitude), Number(t.lon ?? t.longitude));
+              return near && near.camp.id === camp.id && near.distanceKm <= 150;
+            }).length;
+            appendMessage({
+              role: 'assistant',
+              text: `### ${camp.nameEn} (${camp.name})\n- **Region:** ${camp.region}, ${camp.country}\n- **Coordinates:** \`${camp.lat.toFixed(5)}, ${camp.lon.toFixed(5)}\`\n- **Units within 150 km:** ${nearbyCount}`,
+              mapFocus: { lat: camp.lat, lon: camp.lon, zoom: 11 },
+            });
+            return;
+          }
+        }
+        const listMd = FIXED_FIELD_CAMPS.map(
+          (c) => `- **${c.nameEn}** (${c.name}) — ${c.country} \`${c.lat.toFixed(4)}, ${c.lon.toFixed(4)}\``
+        ).join('\n');
+        appendMessage({
+          role: 'assistant',
+          text: `### Field Camps\n${listMd}`,
+        });
+        return;
+      }
+
+      // Fleet summary or General Q&A
+      const fleet = buildFleetSummary({ transmitters, birds, alerts, positions });
+      const factual = formatFleetSummaryMarkdown(fleet);
+      let replyText = factual;
+      if (activeGeminiKey && intent.type === 'general_qa') {
+        try {
+          replyText = await enhanceWithGemini({
+            apiKey: activeGeminiKey,
+            userQuestion: raw,
+            factualSummary: `${factual}\n\nLoaded Garmin GPX tracks: ${garminTracks.map((g) => `${g.name} (${g.distanceKm} km)`).join(', ') || 'None'}`,
+          });
+        } catch {
+          replyText = `${factual}\n\n*Tip: Mention a PTT ID + dates (e.g. "Analyze 284108 last 14 days"), a Garmin GPX name, or ask to "Make PDF report".*`;
+        }
+      } else if (intent.type === 'general_qa') {
+        replyText = `${factual}\n\n*Tip: You can ask me things like **"Analyze 284108 from 2026-11-01 to 2026-11-30"**, **"Analyze Garmin GPX"**, **"Make PDF report for 284108"**, or **"Show low battery transmitters"**.*`;
+      }
+      appendMessage({
+        role: 'assistant',
+        text: replyText,
+        fleetSummary: fleet,
+        metrics: [
+          { label: 'Active', value: String(fleet.activeCount) },
+          { label: 'Total PTTs', value: String(fleet.totalTransmitters) },
+          { label: '24h Fixes', value: String(fleet.fixesLast24h) },
+        ],
+      });
+    } catch (err: any) {
+      appendMessage({
+        role: 'assistant',
+        text: `Could not complete analysis: ${err?.message || 'Unexpected error'}`,
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleQuickAnalyzeBird = async () => {
+    if (!selectedPtt || isBusy) return;
+    const s = new Date(`${startDateStr}T00:00:00.000Z`);
+    const e = new Date(`${endDateStr}T23:59:59.999Z`);
+    const label = `Analyze PTT ${selectedPtt} from ${startDateStr} to ${endDateStr}`;
+    appendMessage({ role: 'user', text: label });
+    setIsBusy(true);
+    try {
+      await runBirdTrackAnalysis(selectedPtt, s, e, label);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleQuickAnalyzeGpx = async () => {
+    if (isBusy) return;
+    const trk = garminTracks.find((t) => t.id === selectedGpxId) || garminTracks[0];
+    const label = trk ? `Analyze Garmin GPX: ${trk.name}` : 'Analyze Garmin GPX';
+    appendMessage({ role: 'user', text: label });
+    setIsBusy(true);
+    try {
+      await runGarminTrackAnalysis(trk || '', label);
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleQuickReport = async (fmt: 'pdf' | 'excel' | 'qgis') => {
+    if (isBusy) return;
+    const scopeText =
+      reportScope === 'bird'
+        ? `PTT ${selectedPtt}`
+        : reportScope === 'gpx'
+          ? 'Garmin GPX'
+          : 'Fleet';
+    appendMessage({ role: 'user', text: `Generate ${fmt.toUpperCase()} report for ${scopeText}` });
+    setIsBusy(true);
+    try {
+      if (reportScope === 'bird' && selectedPtt) {
+        const s = new Date(`${startDateStr}T00:00:00.000Z`);
+        const e = new Date(`${endDateStr}T23:59:59.999Z`);
+        await runBirdTrackAnalysis(selectedPtt, s, e, undefined, fmt);
+      } else if (reportScope === 'gpx') {
+        const trk = garminTracks.find((t) => t.id === selectedGpxId) || garminTracks[0];
+        if (fmt === 'qgis') {
+          setQgisConnectActiveTab('reports');
+          setActiveTab('QGIS Connect');
+          appendMessage({ role: 'assistant', text: 'Opened **QGIS Connect → Map Reports**.' });
+        } else {
+          await runGarminTrackAnalysis(trk || '', undefined, fmt);
+        }
+      } else {
+        const fleet = buildFleetSummary({ transmitters, birds, alerts, positions });
+        const md = formatFleetSummaryMarkdown(fleet);
+        if (fmt === 'excel') exportFleetReportExcel(fleet, transmitters);
+        else if (fmt === 'qgis') {
+          setQgisConnectActiveTab('reports');
+          setActiveTab('QGIS Connect');
+        } else exportFleetReportPdf(fleet, md);
+        appendMessage({
+          role: 'assistant',
+          text:
+            fmt === 'qgis'
+              ? `${md}\n\n*Opened **QGIS Connect → Map Reports**.*`
+              : `${md}\n\n*Downloaded Fleet **${fmt.toUpperCase()}** report.*`,
+          fleetSummary: fleet,
+        });
+      }
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleGpxFilePicked = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || isBusy) return;
+    appendMessage({ role: 'user', text: `Analyze uploaded GPX file: ${file.name}` });
+    setIsBusy(true);
+    try {
+      const parsed = await parseGpxFile(file, garminTracks.length);
+      await runGarminTrackAnalysis(parsed, `Analyze ${file.name}`, undefined, true);
+    } catch (err: any) {
+      appendMessage({
+        role: 'assistant',
+        text: `Failed to parse GPX file \`${file.name}\`: ${err?.message || 'Invalid XML/GPX'}`,
+      });
+    } finally {
+      setIsBusy(false);
+    }
+  };
+
+  const handleFlyToMap = (focus: NonNullable<ChatMessage['mapFocus']>) => {
+    setSharedMapCenter([focus.lat, focus.lon]);
+    setSharedMapZoom(focus.zoom || 11);
+    if (focus.txId) setSelectedTransmitterIds([focus.txId]);
+    setActiveTab('Live Tracking');
+  };
+
+  if (!isOpen) {
+    return (
+      <button
+        type="button"
+        onClick={() => setIsOpen(true)}
+        className="fixed bottom-20 md:bottom-5 right-4 md:right-5 z-[1200] flex items-center gap-2.5 px-4 py-3 rounded-full bg-slate-900 hover:bg-slate-800 text-white shadow-2xl border border-brand-500/60 transition-all hover:scale-[1.03] active:scale-95 group"
+        title="Open RAF AI Assistant"
+      >
+        <div className="w-7 h-7 rounded-full bg-brand-500/20 border border-brand-400/60 flex items-center justify-center text-brand-300">
+          <Sparkles size={15} className="group-hover:rotate-12 transition-transform" />
+        </div>
+        <span className="text-xs font-bold tracking-wide">AI Assistant</span>
+        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+      </button>
+    );
+  }
+
+  return (
+    <div
+      className={`fixed bottom-16 md:bottom-5 right-3 md:right-5 z-[1300] flex flex-col bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-2xl shadow-2xl overflow-hidden transition-all duration-200 ${
+        isExpanded
+          ? 'w-[min(760px,calc(100vw-1.5rem))] h-[min(82vh,760px)]'
+          : 'w-[min(430px,calc(100vw-1.5rem))] h-[min(76vh,640px)]'
+      }`}
+    >
+      {/* Header */}
+      <div className="bg-slate-900 text-white px-4 py-3 flex items-center justify-between border-b border-brand-500/40 shrink-0">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-xl bg-brand-500/20 border border-brand-400/50 flex items-center justify-center text-brand-300">
+            <Bot size={18} />
+          </div>
+          <div>
+            <div className="text-sm font-extrabold leading-tight flex items-center gap-2">
+              <span>RAF AI Assistant</span>
+              <span
+                className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
+                  activeGeminiKey
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                    : 'bg-brand-500/20 text-brand-200 border border-brand-400/40'
+                }`}
+              >
+                {activeGeminiKey ? 'Gemini AI + Telemetry' : 'Smart Telemetry Engine'}
+              </span>
+            </div>
+            <p className="text-[10px] text-slate-400">Tracks, Garmin GPX &amp; Instant Reports</p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1">
+          {!envApiKey && (
+            <button
+              type="button"
+              onClick={() => setShowKeyConfig((v) => !v)}
+              className={`p-1.5 rounded-lg transition-colors ${
+                showKeyConfig ? 'bg-brand-500 text-slate-950' : 'text-slate-300 hover:bg-slate-800'
+              }`}
+              title="Configure Gemini API Key (Optional)"
+            >
+              <KeyRound size={15} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => setIsExpanded((v) => !v)}
+            className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-800 transition-colors"
+            title={isExpanded ? 'Compact size' : 'Expand assistant'}
+          >
+            {isExpanded ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              setMessages([
+                {
+                  id: 'reset',
+                  role: 'assistant',
+                  timestamp: new Date().toISOString(),
+                  text: 'Chat cleared. Ask me to analyze a bird track, inspect a Garmin GPX track, or generate a report.',
+                },
+              ])
+            }
+            className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-800 transition-colors"
+            title="Clear conversation"
+          >
+            <Trash2 size={15} />
+          </button>
+          <button
+            type="button"
+            onClick={() => setIsOpen(false)}
+            className="p-1.5 rounded-lg text-slate-300 hover:bg-red-500/20 hover:text-red-300 transition-colors"
+            title="Close AI Assistant"
+          >
+            <X size={16} />
+          </button>
+        </div>
+      </div>
+
+      {/* Optional Gemini Key Panel */}
+      {showKeyConfig && !envApiKey && (
+        <div className="px-3 py-2.5 bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-xs shrink-0 space-y-1.5">
+          <div className="flex items-center justify-between font-bold text-slate-700 dark:text-slate-200">
+            <span>Optional Gemini API Key</span>
+            <span className="text-[10px] font-normal text-slate-500">Telemetry works even without key</span>
+          </div>
+          <input
+            type="password"
+            value={localApiKey}
+            onChange={(e) => {
+              setLocalApiKey(e.target.value);
+              setSafeLocalKey(e.target.value);
+            }}
+            placeholder="Paste Gemini API key (shared with AI Predictions)..."
+            className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs outline-none focus:ring-2 focus:ring-brand-500"
+          />
+        </div>
+      )}
+
+      {/* Quick Action Builder Bar */}
+      <div className="px-3 py-2 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-700 shrink-0 space-y-2">
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => setQuickTab('bird')}
+            className={`flex-1 py-1 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-colors ${
+              quickTab === 'bird'
+                ? 'bg-white dark:bg-slate-900 text-brand-700 dark:text-brand-300 shadow-sm border border-brand-200 dark:border-brand-800'
+                : 'text-slate-500 hover:text-slate-800 dark:text-slate-400'
+            }`}
+          >
+            <Radio size={12} /> Bird Track
+          </button>
+          <button
+            type="button"
+            onClick={() => setQuickTab('gpx')}
+            className={`flex-1 py-1 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-colors ${
+              quickTab === 'gpx'
+                ? 'bg-white dark:bg-slate-900 text-orange-600 dark:text-orange-300 shadow-sm border border-orange-200 dark:border-orange-800'
+                : 'text-slate-500 hover:text-slate-800 dark:text-slate-400'
+            }`}
+          >
+            <Route size={12} /> Garmin GPX
+          </button>
+          <button
+            type="button"
+            onClick={() => setQuickTab('report')}
+            className={`flex-1 py-1 px-2 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 transition-colors ${
+              quickTab === 'report'
+                ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 shadow-sm border border-emerald-200 dark:border-emerald-800'
+                : 'text-slate-500 hover:text-slate-800 dark:text-slate-400'
+            }`}
+          >
+            <FileText size={12} /> Make Report
+          </button>
+        </div>
+
+        {quickTab === 'bird' && (
+          <div className="space-y-1.5">
+            <div className="flex gap-1.5">
+              <select
+                value={selectedPtt}
+                onChange={(e) => setSelectedPtt(e.target.value)}
+                className="flex-1 min-w-0 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-800 dark:text-slate-100"
+              >
+                {sortedTransmitters.map((t) => {
+                  const b = findBirdForTransmitter(birds, t.bird_id);
+                  return (
+                    <option key={t.id || t.platform_id} value={normalizePttId(t.platform_id)}>
+                      {t.platform_id} {b ? `(${b.ring_id})` : ''}
+                    </option>
+                  );
+                })}
+              </select>
+              <button
+                type="button"
+                onClick={() => applyDatePreset(7)}
+                className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-600 text-[10px] font-bold text-slate-600 dark:text-slate-300 hover:border-brand-400"
+              >
+                7D
+              </button>
+              <button
+                type="button"
+                onClick={() => applyDatePreset(30)}
+                className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-600 text-[10px] font-bold text-slate-600 dark:text-slate-300 hover:border-brand-400"
+              >
+                30D
+              </button>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <Calendar size={12} className="text-slate-400 shrink-0" />
+              <input
+                type="date"
+                value={startDateStr}
+                onChange={(e) => setStartDateStr(e.target.value)}
+                className="flex-1 min-w-0 px-1.5 py-1 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px] text-slate-700 dark:text-slate-200"
+              />
+              <span className="text-[10px] text-slate-400">to</span>
+              <input
+                type="date"
+                value={endDateStr}
+                onChange={(e) => setEndDateStr(e.target.value)}
+                className="flex-1 min-w-0 px-1.5 py-1 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px] text-slate-700 dark:text-slate-200"
+              />
+              <button
+                type="button"
+                onClick={handleQuickAnalyzeBird}
+                disabled={!selectedPtt || isBusy}
+                className="px-2.5 py-1 rounded-lg bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white text-[11px] font-bold shrink-0"
+              >
+                Analyze
+              </button>
+            </div>
+          </div>
+        )}
+
+        {quickTab === 'gpx' && (
+          <div className="flex items-center gap-1.5">
+            <select
+              value={selectedGpxId}
+              onChange={(e) => setSelectedGpxId(e.target.value)}
+              className="flex-1 min-w-0 px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-800 dark:text-slate-100"
+            >
+              {garminTracks.length === 0 ? (
+                <option value="">No saved GPX tracks (upload .gpx →)</option>
+              ) : (
+                garminTracks.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} ({t.distanceKm} km)
+                  </option>
+                ))
+              )}
+            </select>
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px] font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-100 shrink-0"
+              title="Upload a .gpx file to analyze"
+            >
+              + GPX
+            </button>
+            <button
+              type="button"
+              onClick={handleQuickAnalyzeGpx}
+              disabled={garminTracks.length === 0 || isBusy}
+              className="px-2.5 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-700 disabled:opacity-50 text-white text-[11px] font-bold shrink-0"
+            >
+              Analyze
+            </button>
+          </div>
+        )}
+
+        {quickTab === 'report' && (
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <select
+              value={reportScope}
+              onChange={(e) => setReportScope(e.target.value as 'fleet' | 'bird' | 'gpx')}
+              className="flex-1 min-w-[120px] px-2 py-1.5 rounded-lg border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-800 dark:text-slate-100"
+            >
+              <option value="fleet">Whole Fleet Summary</option>
+              <option value="bird">Selected Bird ({selectedPtt || 'None'})</option>
+              <option value="gpx">Garmin GPX Track</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => handleQuickReport('pdf')}
+              disabled={isBusy}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold flex items-center gap-1"
+            >
+              <Download size={12} /> PDF
+            </button>
+            <button
+              type="button"
+              onClick={() => handleQuickReport('excel')}
+              disabled={isBusy}
+              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1"
+            >
+              <FileSpreadsheet size={12} /> Excel
+            </button>
+            <button
+              type="button"
+              onClick={() => handleQuickReport('qgis')}
+              disabled={isBusy}
+              className="px-2.5 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-[11px] font-bold"
+            >
+              Map Report
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Chat Messages */}
+      <div className="flex-1 overflow-y-auto px-3 py-3 space-y-3 bg-slate-50/50 dark:bg-slate-950/40 custom-scrollbar">
+        {messages.map((msg) => (
+          <div
+            key={msg.id}
+            className={`flex flex-col ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+          >
+            <div
+              className={`max-w-[92%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed shadow-sm ${
+                msg.role === 'user'
+                  ? 'bg-slate-900 text-white rounded-br-sm'
+                  : 'bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 border border-slate-200/80 dark:border-slate-700 rounded-bl-sm'
+              }`}
+            >
+              {msg.metrics && msg.metrics.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 mb-2 pb-2 border-b border-slate-100 dark:border-slate-700">
+                  {msg.metrics.map((m) => (
+                    <div
+                      key={m.label}
+                      className="px-2 py-0.5 rounded-md bg-brand-50 dark:bg-brand-900/30 border border-brand-200/70 dark:border-brand-800/50 text-[10px]"
+                    >
+                      <span className="text-slate-500 dark:text-slate-400">{m.label}: </span>
+                      <strong className="text-brand-800 dark:text-brand-200">{m.value}</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="prose prose-xs dark:prose-invert max-w-none [&_h3]:text-sm [&_h3]:font-extrabold [&_h3]:mb-1 [&_h4]:text-xs [&_h4]:font-bold [&_h4]:mt-2 [&_h4]:mb-1 [&_ul]:my-1 [&_li]:my-0.5">
+                <ReactMarkdown>{msg.text}</ReactMarkdown>
+              </div>
+
+              {/* Action Buttons on Bot Reply */}
+              {msg.role === 'assistant' &&
+                (msg.birdAnalysis || msg.gpxAnalysis || msg.fleetSummary || msg.mapFocus) && (
+                  <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-700 flex flex-wrap gap-1.5">
+                    {msg.mapFocus && (
+                      <button
+                        type="button"
+                        onClick={() => handleFlyToMap(msg.mapFocus!)}
+                        className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 text-[10px] font-bold flex items-center gap-1"
+                      >
+                        <MapPin size={11} className="text-brand-600 dark:text-brand-400" /> Live Map
+                      </button>
+                    )}
+
+                    {msg.birdAnalysis && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => exportBirdTrackPdf(msg.birdAnalysis!, msg.text)}
+                          className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold flex items-center gap-1"
+                        >
+                          <Download size={11} /> PDF
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => exportBirdTrackExcel(msg.birdAnalysis!)}
+                          className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold flex items-center gap-1"
+                        >
+                          <FileSpreadsheet size={11} /> Excel
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedTransmitterIds([msg.birdAnalysis!.platformId]);
+                            setQgisConnectActiveTab('reports');
+                            setActiveTab('QGIS Connect');
+                          }}
+                          className="px-2 py-1 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-[10px] font-bold"
+                        >
+                          QGIS Report
+                        </button>
+                      </>
+                    )}
+
+                    {msg.gpxAnalysis && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => exportGpxAnalysisPdf(msg.gpxAnalysis!, msg.text)}
+                          className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold flex items-center gap-1"
+                        >
+                          <Download size={11} /> PDF
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => exportGpxAnalysisExcel(msg.gpxAnalysis!)}
+                          className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold flex items-center gap-1"
+                        >
+                          <FileSpreadsheet size={11} /> Excel
+                        </button>
+                        {msg.rawUploadedTrack && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await addGarminTrack(msg.rawUploadedTrack!);
+                              setActiveTab('Live Tracking');
+                            }}
+                            className="px-2 py-1 rounded-lg bg-orange-600 hover:bg-orange-700 text-white text-[10px] font-bold"
+                          >
+                            Save GPX to Map
+                          </button>
+                        )}
+                      </>
+                    )}
+
+                    {msg.fleetSummary && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => exportFleetReportPdf(msg.fleetSummary!, msg.text)}
+                          className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold flex items-center gap-1"
+                        >
+                          <Download size={11} /> Fleet PDF
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => exportFleetReportExcel(msg.fleetSummary!, transmitters)}
+                          className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold flex items-center gap-1"
+                        >
+                          <FileSpreadsheet size={11} /> Fleet Excel
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+            </div>
+          </div>
+        ))}
+
+        {isBusy && (
+          <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 px-2">
+            <Loader2 size={14} className="animate-spin text-brand-600" />
+            <span>Analyzing telemetry &amp; generating insights...</span>
+          </div>
+        )}
+        <div ref={scrollEndRef} />
+      </div>
+
+      {/* Quick Prompt Suggestions */}
+      <div className="px-3 py-1.5 bg-white dark:bg-slate-900 border-t border-slate-100 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto scrollbar-hide shrink-0">
+        {[
+          { label: 'Fleet Summary', prompt: 'Show fleet summary' },
+          { label: 'Low Battery', prompt: 'Show low battery transmitters' },
+          { label: 'Active Alerts', prompt: 'Show active alerts' },
+          { label: 'Field Camps', prompt: 'List field camps' },
+        ].map((chip) => (
+          <button
+            key={chip.label}
+            type="button"
+            onClick={() => handlePromptSubmit(chip.prompt)}
+            disabled={isBusy}
+            className="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-brand-50 dark:bg-slate-800 dark:hover:bg-slate-700 text-[10px] font-bold text-slate-700 dark:text-slate-300 border border-slate-200/80 dark:border-slate-700 whitespace-nowrap transition-colors"
+          >
+            {chip.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Composer */}
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          handlePromptSubmit();
+        }}
+        className="p-2.5 bg-white dark:bg-slate-900 border-t border-slate-200 dark:border-slate-700 flex items-center gap-2 shrink-0"
+      >
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".gpx,application/gpx+xml,text/xml"
+          className="hidden"
+          onChange={handleGpxFilePicked}
+        />
+        <button
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          disabled={isBusy}
+          className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-orange-600 hover:bg-orange-50 dark:hover:bg-slate-800 transition-colors shrink-0"
+          title="Attach Garmin .gpx file to analyze"
+        >
+          <Paperclip size={16} />
+        </button>
+        <input
+          type="text"
+          value={inputText}
+          onChange={(e) => setInputText(e.target.value)}
+          placeholder="Ask AI: 'Analyze 284108 last 14 days', 'Garmin GPX', 'PDF report'..."
+          className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 border border-transparent focus:border-brand-400 text-xs text-slate-800 dark:text-slate-100 outline-none"
+        />
+        <button
+          type="submit"
+          disabled={!inputText.trim() || isBusy}
+          className="p-2 rounded-xl bg-brand-600 hover:bg-brand-700 disabled:opacity-40 text-white transition-colors shrink-0"
+          title="Send"
+        >
+          <Send size={16} />
+        </button>
+      </form>
+    </div>
+  );
+};

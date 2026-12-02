@@ -44,6 +44,7 @@ const Settings = React.lazy(() => import('./views/Settings').then(m => ({ defaul
 const HelpSupport = React.lazy(() => import('./views/HelpSupport').then(m => ({ default: m.HelpSupport })));
 const GeoSpatialAnalysis = React.lazy(() => import('./views/GeoSpatialAnalysis').then(m => ({ default: m.GeoSpatialAnalysis })));
 const DataUpload = React.lazy(() => import('./views/DataUpload').then(m => ({ default: m.DataUpload })));
+const AiAssistantWidget = React.lazy(() => import('./src/components/ai/AiAssistantWidget').then(m => ({ default: m.AiAssistantWidget })));
 
 const ViewLoader = () => (
   <div className="flex-1 flex flex-col items-center justify-center min-h-[50vh] text-gray-400 dark:text-gray-500">
@@ -868,6 +869,9 @@ const App = () => {
         </div>
       </div>
       <ToastContainer />
+      <React.Suspense fallback={null}>
+        <AiAssistantWidget />
+      </React.Suspense>
     </div>
   );
 };
