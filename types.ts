@@ -12,7 +12,7 @@ export interface User {
   status: 'active' | 'inactive';
   lastLogin?: string;
   permissions: string[]; // List of accessible modules/actions
-  appAccess?: ('web' | 'ios' | 'ios_data_upload')[];
+  appAccess?: ('web' | 'ios' | 'ios_data_upload' | 'ai_assistant')[];
   iosDataUpload?: boolean;
   iosPttVisibility?: 'all' | 'custom';
   iosVisiblePtts?: string[];

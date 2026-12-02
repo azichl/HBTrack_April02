@@ -109,4 +109,22 @@ describe('User Management Custom Permissions', () => {
     // Standard viewer does not have access
     expect(canAccessUserManagement('Viewer', ['View Data'])).toBe(false);
   });
+
+  it('activates RAF AI Assistant for Manager by default and only for users granted ai_assistant access', () => {
+    const canUseAiAssistant = (role: string, appAccess?: string[]): boolean =>
+      role === 'Manager' || (Array.isArray(appAccess) && appAccess.includes('ai_assistant'));
+
+    // Always active for Manager regardless of appAccess array
+    expect(canUseAiAssistant('Manager', ['web', 'ios'])).toBe(true);
+    expect(canUseAiAssistant('Manager', [])).toBe(true);
+
+    // Off by default for other roles unless explicitly granted by Manager
+    expect(canUseAiAssistant('Administrator', ['web', 'ios', 'ios_data_upload'])).toBe(false);
+    expect(canUseAiAssistant('Researcher', ['web'])).toBe(false);
+    expect(canUseAiAssistant('Viewer', undefined)).toBe(false);
+
+    // Active once Manager grants 'ai_assistant' in Users access
+    expect(canUseAiAssistant('Researcher', ['web', 'ai_assistant'])).toBe(true);
+    expect(canUseAiAssistant('Administrator', ['web', 'ios', 'ai_assistant'])).toBe(true);
+  });
 });

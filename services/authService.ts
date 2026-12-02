@@ -48,7 +48,7 @@ export interface AppUser {
   createdAt: string;
   emailVerified?: boolean;
   permissions?: Record<string, boolean> | string[];
-  appAccess?: ('web' | 'ios' | 'ios_data_upload')[];
+  appAccess?: ('web' | 'ios' | 'ios_data_upload' | 'ai_assistant')[];
   iosDataUpload?: boolean;
   iosPttVisibility?: 'all' | 'custom';
   iosVisiblePtts?: string[];
@@ -97,7 +97,7 @@ export async function createUser(
   username?: string,
   phone?: string,
   permissions?: string[] | Record<string, boolean>,
-  appAccess?: ('web' | 'ios' | 'ios_data_upload')[],
+  appAccess?: ('web' | 'ios' | 'ios_data_upload' | 'ai_assistant')[],
   iosDataUpload?: boolean,
   iosPttVisibility?: 'all' | 'custom',
   iosVisiblePtts?: string[]
@@ -127,7 +127,7 @@ export async function updateUserProfile(
     username?: string;
     phone?: string;
     permissions?: Record<string, boolean> | string[];
-    appAccess?: ('web' | 'ios' | 'ios_data_upload')[];
+    appAccess?: ('web' | 'ios' | 'ios_data_upload' | 'ai_assistant')[];
     iosDataUpload?: boolean;
     iosPttVisibility?: 'all' | 'custom';
     iosVisiblePtts?: string[];

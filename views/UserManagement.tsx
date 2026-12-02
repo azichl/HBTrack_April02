@@ -576,6 +576,11 @@ export const UserManagement = () => {
                                 )}
                              </>
                          )}
+                         {(user.role === 'Manager' || user.appAccess?.includes('ai_assistant')) && (
+                            <span className="text-[10px] bg-brand-50 text-brand-700 dark:bg-brand-900/30 dark:text-brand-300 px-2 py-0.5 rounded border border-brand-200 dark:border-brand-800 font-semibold">
+                              AI Assistant
+                            </span>
+                         )}
                       </div>
                     </td>
                     <td className="py-4 text-right">
@@ -853,7 +858,7 @@ export const UserManagement = () => {
                           <Lock size={14} className="text-gray-500" />
                           App Access
                        </h4>
-                       <div className="flex gap-4">
+                       <div className="flex flex-wrap gap-4">
                           <label className="flex items-center gap-2 cursor-pointer">
                              <input 
                                 type="checkbox" 
@@ -897,6 +902,28 @@ export const UserManagement = () => {
                                 }} 
                              />
                              <span className="text-sm text-gray-700 dark:text-gray-300 font-medium">iOS Data Upload</span>
+                          </label>
+                          <label className="flex items-center gap-2 cursor-pointer">
+                             <input 
+                                type="checkbox" 
+                                className="rounded border-gray-300 text-brand-600 focus:ring-brand-500"
+                                checked={formData.role === 'Manager' || Boolean(formData.appAccess?.includes('ai_assistant'))}
+                                disabled={formData.role === 'Manager'}
+                                onChange={(e) => {
+                                   const access = formData.appAccess || [];
+                                   const isChecked = e.target.checked;
+                                   const updatedAccess = isChecked
+                                     ? [...access.filter(a => a !== 'ai_assistant'), 'ai_assistant' as const]
+                                     : access.filter(a => a !== 'ai_assistant');
+                                   setFormData({
+                                     ...formData,
+                                     appAccess: updatedAccess
+                                   });
+                                }}
+                             />
+                             <span className="text-sm text-gray-700 dark:text-gray-300 font-medium">
+                               RAF AI Assistant{formData.role === 'Manager' ? ' (Always Active)' : ''}
+                             </span>
                           </label>
                        </div>
                     </div>

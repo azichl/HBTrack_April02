@@ -360,6 +360,10 @@ const App = () => {
     currentUserIosDataUpload === true ||
     (currentUserAppAccess && currentUserAppAccess.includes('ios_data_upload'));
 
+  const canUseAiAssistant =
+    currentUserRole === 'Manager' ||
+    (Array.isArray(currentUserAppAccess) && currentUserAppAccess.includes('ai_assistant'));
+
   // Define auto-logout behavior on idle
   const handleIdle = useCallback(() => {
     if (currentUser) {
@@ -869,9 +873,11 @@ const App = () => {
         </div>
       </div>
       <ToastContainer />
-      <React.Suspense fallback={null}>
-        <AiAssistantWidget />
-      </React.Suspense>
+      {canUseAiAssistant && (
+        <React.Suspense fallback={null}>
+          <AiAssistantWidget />
+        </React.Suspense>
+      )}
     </div>
   );
 };
