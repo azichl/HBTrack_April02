@@ -4,6 +4,7 @@ import {
   Bot,
   Calendar,
   Check,
+  CheckCircle2,
   Download,
   Eye,
   EyeOff,
@@ -15,6 +16,7 @@ import {
   Maximize2,
   Minimize2,
   Paperclip,
+  Plus,
   Radio,
   Route,
   Send,
@@ -51,6 +53,17 @@ import {
   GarminTrackAnalysis,
   parseAiIntent,
 } from '../../services/aiAssistantEngine';
+import {
+  activateSavedKey,
+  loadAiVaultFromCloudAndIdb,
+  loadAiVaultSync,
+  maskApiKey,
+  mergeAiSettings,
+  persistAiVaultEverywhere,
+  removeSavedKey,
+  StoredAiSettings,
+  upsertSavedKey,
+} from '../../services/aiKeyVault';
 import {
   exportBirdTrackExcel,
   exportBirdTrackPdf,
@@ -117,57 +130,6 @@ interface ChatMessage {
   actionStatus?: 'pending' | 'applying' | 'applied' | 'cancelled' | 'error';
   actionFeedback?: string;
 }
-
-const SETTINGS_STORAGE_KEY = 'raf_ai_model_settings';
-
-const loadSafeAiSettings = (): AiModelSettings => {
-  const defaults: AiModelSettings = {
-    activeProvider: 'gemini',
-    keys: {},
-    models: {
-      gemini: 'gemini-2.5-flash',
-      openai: 'gpt-4o',
-      anthropic: 'claude-sonnet-4-20250514',
-      deepseek: 'deepseek-chat',
-      openrouter: 'google/gemini-2.5-flash',
-      custom: '',
-    },
-    customBaseUrl: 'https://api.openai.com/v1',
-  };
-  try {
-    const legacyGeminiKey = localStorage.getItem('gemini_api_key') || '';
-    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      return {
-        activeProvider: parsed.activeProvider || 'gemini',
-        keys: {
-          ...(legacyGeminiKey ? { gemini: legacyGeminiKey } : {}),
-          ...(parsed.keys || {}),
-        },
-        models: { ...defaults.models, ...(parsed.models || {}) },
-        customBaseUrl: parsed.customBaseUrl || defaults.customBaseUrl,
-      };
-    }
-    if (legacyGeminiKey) {
-      defaults.keys.gemini = legacyGeminiKey;
-    }
-  } catch {
-    // ignore storage restriction
-  }
-  return defaults;
-};
-
-const saveSafeAiSettings = (settings: AiModelSettings) => {
-  try {
-    localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
-    const gemKey = (settings.keys.gemini || '').trim();
-    if (gemKey) localStorage.setItem('gemini_api_key', gemKey);
-    else localStorage.removeItem('gemini_api_key');
-  } catch {
-    // ignore storage restriction
-  }
-};
 
 interface QgisPromptConfigCardProps {
   initialIds: string[];
@@ -391,7 +353,13 @@ export const AiAssistantWidget: React.FC = () => {
   const [isExpanded, setIsExpanded] = useState(false);
   const [showKeyConfig, setShowKeyConfig] = useState(false);
   const [showRawKey, setShowRawKey] = useState(false);
-  const [aiSettings, setAiSettings] = useState<AiModelSettings>(() => loadSafeAiSettings());
+  const [aiSettings, setAiSettings] = useState<StoredAiSettings>(() => loadAiVaultSync());
+  const [keyInputDraft, setKeyInputDraft] = useState<string>(
+    () => loadAiVaultSync().keys[loadAiVaultSync().activeProvider] || ''
+  );
+  const [keyLabelDraft, setKeyLabelDraft] = useState<string>('');
+  const [keySaveStatus, setKeySaveStatus] = useState<{ text: string; tone: 'ok' | 'warn' | 'err' } | null>(null);
+  const currentUserId = currentUser?.uid || currentUser?.id || null;
   const [qgisQueueJob, setQgisQueueJob] = useState<{
     jobKey: string;
     queue: string[];
@@ -432,12 +400,92 @@ export const AiAssistantWidget: React.FC = () => {
   const activeModelName =
     (aiSettings.models[aiSettings.activeProvider] || activeProviderDef.defaultModels[0] || '').trim();
 
-  const updateAiSettings = (updater: (prev: AiModelSettings) => AiModelSettings) => {
-    setAiSettings((prev) => {
-      const next = updater(prev);
-      saveSafeAiSettings(next);
-      return next;
+  const aiSettingsRef = useRef(aiSettings);
+  aiSettingsRef.current = aiSettings;
+
+  const updateAiSettings = (updater: (prev: StoredAiSettings) => StoredAiSettings) => {
+    const next = updater(aiSettingsRef.current);
+    setAiSettings(next);
+    void persistAiVaultEverywhere(next, currentUserId).then((res) => {
+      if (res.error) {
+        setKeySaveStatus({ text: res.error, tone: 'err' });
+      }
     });
+    return next;
+  };
+
+  // Hydrate API key vault from IndexedDB + Cloud Firestore on mount & user auth change
+  useEffect(() => {
+    let cancelled = false;
+    void loadAiVaultFromCloudAndIdb(currentUserId).then((remote) => {
+      if (cancelled) return;
+      setAiSettings((prev) => {
+        const merged = mergeAiSettings(prev, remote);
+        const restoredKey = merged.keys[merged.activeProvider] || '';
+        if (restoredKey) {
+          setKeyInputDraft((curr) => (curr.trim() ? curr : restoredKey));
+        }
+        return merged;
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUserId]);
+
+  const commitKeyToVault = async (rawKey: string, rawLabel?: string) => {
+    const cleanKey = rawKey.trim();
+    if (!cleanKey) {
+      setKeySaveStatus({ text: 'Enter an API key first.', tone: 'warn' });
+      return;
+    }
+    const base = aiSettingsRef.current;
+    const next = upsertSavedKey(base, {
+      provider: base.activeProvider,
+      apiKey: cleanKey,
+      model: base.models[base.activeProvider] || activeModelName,
+      baseUrl: base.activeProvider === 'custom' ? base.customBaseUrl : undefined,
+      label: rawLabel,
+    });
+    setAiSettings(next);
+    setKeyInputDraft(cleanKey);
+    const savedEntry = (next.savedKeys || []).find((k) => k.id === next.activeKeyId);
+    if (savedEntry) setKeyLabelDraft(savedEntry.label);
+
+    const res = await persistAiVaultEverywhere(next, currentUserId);
+    if (res.error) {
+      setKeySaveStatus({ text: res.error, tone: 'err' });
+    } else if (res.cloudSaved) {
+      setKeySaveStatus({ text: 'Saved to Browser + Cloud Vault', tone: 'ok' });
+    } else {
+      setKeySaveStatus({ text: 'Saved locally (persists across refresh)', tone: 'ok' });
+    }
+  };
+
+  const handleSelectSavedKey = (keyId: string) => {
+    const next = updateAiSettings((prev) => activateSavedKey(prev, keyId));
+    const selected = (next.savedKeys || []).find((k) => k.id === keyId);
+    if (selected) {
+      setKeyInputDraft(selected.apiKey);
+      setKeyLabelDraft(selected.label);
+      setKeySaveStatus({ text: `Switched to "${selected.label}"`, tone: 'ok' });
+    }
+  };
+
+  const handleDeleteSavedKey = (keyId: string) => {
+    const next = updateAiSettings((prev) => removeSavedKey(prev, keyId));
+    const nextKey = next.keys[next.activeProvider] || '';
+    setKeyInputDraft(nextKey);
+    const nextEntry = (next.savedKeys || []).find((k) => k.id === next.activeKeyId);
+    setKeyLabelDraft(nextEntry?.label || '');
+    setKeySaveStatus({ text: 'Removed saved key', tone: 'warn' });
+  };
+
+  const handleStartNewKeyDraft = () => {
+    setKeyInputDraft('');
+    setKeyLabelDraft('');
+    setShowRawKey(true);
+    setKeySaveStatus({ text: 'Enter new API key & click Save Key', tone: 'warn' });
   };
 
   const [quickTab, setQuickTab] = useState<QuickToolTab>('bird');
@@ -1475,19 +1523,39 @@ export const AiAssistantWidget: React.FC = () => {
             <Bot size={18} />
           </div>
           <div>
-            <div className="text-sm font-extrabold leading-tight flex items-center gap-2">
+            <div className="text-sm font-extrabold leading-tight flex items-center gap-2 flex-wrap">
               <span>RAF AI Assistant</span>
-              <span
-                className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
-                  activeApiKey
-                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
-                    : 'bg-brand-500/20 text-brand-200 border border-brand-400/40'
-                }`}
-              >
-                {activeApiKey
-                  ? `${activeProviderDef.label.replace('Google ', '').replace('Anthropic ', '').replace(' (OpenAI API)', '')} · ${activeModelName || 'Custom'}`
-                  : 'Smart Telemetry Engine'}
-              </span>
+              {(aiSettings.savedKeys || []).length > 1 ? (
+                <select
+                  value={aiSettings.activeKeyId || ''}
+                  onChange={(e) => {
+                    if (e.target.value) handleSelectSavedKey(e.target.value);
+                  }}
+                  title="Switch active saved API key"
+                  className="text-[9px] font-bold px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 outline-none cursor-pointer max-w-[175px]"
+                >
+                  {aiSettings.savedKeys!.map((k) => (
+                    <option key={k.id} value={k.id} className="bg-slate-900 text-white">
+                      {k.label} ({k.model || k.provider})
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowKeyConfig((v) => !v)}
+                  className={`text-[9px] font-bold px-2 py-0.5 rounded-full ${
+                    activeApiKey
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                      : 'bg-brand-500/20 text-brand-200 border border-brand-400/40'
+                  }`}
+                  title="Configure AI Provider & Saved API Keys"
+                >
+                  {activeApiKey
+                    ? `${activeProviderDef.label.replace('Google ', '').replace('Anthropic ', '').replace(' (OpenAI API)', '')} · ${activeModelName || 'Custom'}`
+                    : 'Smart Telemetry Engine'}
+                </button>
+              )}
             </div>
             <p className="text-[10px] text-slate-400">Tracks, Garmin GPX &amp; Instant Reports</p>
           </div>
@@ -1540,15 +1608,100 @@ export const AiAssistantWidget: React.FC = () => {
         </div>
       </div>
 
-      {/* AI Provider, Model & API Key Configuration Panel */}
+      {/* AI Provider, Model & Saved API Keys Vault Panel */}
       {showKeyConfig && (
-        <div className="px-3 py-2.5 bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-xs shrink-0 space-y-2">
-          <div className="flex items-center justify-between font-bold text-slate-700 dark:text-slate-200">
-            <span>AI Provider &amp; API Keys</span>
-            <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
-              Telemetry works even without key
-            </span>
+        <div className="px-3 py-2.5 bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 text-xs shrink-0 space-y-2 max-h-[340px] overflow-y-auto">
+          <div className="flex items-center justify-between font-bold text-slate-700 dark:text-slate-200 gap-2">
+            <span>AI Provider &amp; API Key Vault</span>
+            <div className="flex items-center gap-1.5">
+              {keySaveStatus ? (
+                <span
+                  className={`text-[10px] font-semibold flex items-center gap-1 ${
+                    keySaveStatus.tone === 'ok'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : keySaveStatus.tone === 'err'
+                        ? 'text-red-600 dark:text-red-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {keySaveStatus.tone === 'ok' && <CheckCircle2 size={11} />}
+                  {keySaveStatus.text}
+                </span>
+              ) : (
+                <span className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                  Telemetry works even without key
+                </span>
+              )}
+            </div>
           </div>
+
+          {/* Saved API Keys Switcher (every introduced key is kept here) */}
+          {(aiSettings.savedKeys || []).length > 0 && (
+            <div className="bg-white dark:bg-slate-900/80 border border-slate-200 dark:border-slate-700 rounded-xl p-2 space-y-1.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                  Saved API Keys ({aiSettings.savedKeys!.length}) — Click to Switch
+                </span>
+                <button
+                  type="button"
+                  onClick={handleStartNewKeyDraft}
+                  className="px-2 py-0.5 rounded-md bg-brand-50 hover:bg-brand-100 dark:bg-brand-500/20 text-brand-700 dark:text-brand-300 text-[10px] font-bold flex items-center gap-1"
+                >
+                  <Plus size={10} /> Add New Key
+                </button>
+              </div>
+              <div className="space-y-1 max-h-28 overflow-y-auto pr-0.5">
+                {aiSettings.savedKeys!.map((entry) => {
+                  const isActive =
+                    aiSettings.activeKeyId === entry.id ||
+                    (aiSettings.activeProvider === entry.provider &&
+                      (aiSettings.keys[entry.provider] || '').trim() === entry.apiKey);
+                  return (
+                    <div
+                      key={entry.id}
+                      className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border transition-colors ${
+                        isActive
+                          ? 'bg-emerald-50/90 dark:bg-emerald-900/25 border-emerald-400 dark:border-emerald-700'
+                          : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 hover:border-brand-400'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSelectSavedKey(entry.id)}
+                        className="flex-1 min-w-0 flex items-center justify-between gap-2 text-left"
+                        title={`Switch active key to ${entry.label}`}
+                      >
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              isActive ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'
+                            }`}
+                          />
+                          <span className="text-[11px] font-bold text-slate-800 dark:text-slate-100 truncate">
+                            {entry.label}
+                          </span>
+                          <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-200/70 dark:bg-slate-700 text-slate-600 dark:text-slate-300 font-semibold uppercase shrink-0">
+                            {entry.provider}
+                          </span>
+                        </div>
+                        <span className="text-[10px] font-mono text-slate-500 dark:text-slate-400 shrink-0">
+                          {maskApiKey(entry.apiKey)}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteSavedKey(entry.id)}
+                        className="p-1 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-900/30 shrink-0"
+                        title={`Delete saved key "${entry.label}"`}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Provider Switcher Chips */}
           <div className="flex flex-wrap gap-1">
@@ -1556,17 +1709,28 @@ export const AiAssistantWidget: React.FC = () => {
               const isCurrent = aiSettings.activeProvider === prov.id;
               const hasKey =
                 Boolean((aiSettings.keys[prov.id] || '').trim()) ||
+                (aiSettings.savedKeys || []).some((k) => k.provider === prov.id) ||
                 (prov.id === 'gemini' && Boolean(envGeminiKey));
               return (
                 <button
                   key={prov.id}
                   type="button"
-                  onClick={() =>
-                    updateAiSettings((prev) => ({
-                      ...prev,
-                      activeProvider: prov.id as AiProviderId,
-                    }))
-                  }
+                  onClick={() => {
+                    const provId = prov.id as AiProviderId;
+                    const next = updateAiSettings((prev) => {
+                      const fallbackSaved = (prev.savedKeys || []).find((k) => k.provider === provId);
+                      const resolvedKey = (prev.keys[provId] || fallbackSaved?.apiKey || '').trim();
+                      return {
+                        ...prev,
+                        activeProvider: provId,
+                        activeKeyId: fallbackSaved?.id,
+                        keys: resolvedKey ? { ...prev.keys, [provId]: resolvedKey } : prev.keys,
+                      };
+                    });
+                    const matchingEntry = (next.savedKeys || []).find((k) => k.provider === provId);
+                    setKeyInputDraft(next.keys[provId] || matchingEntry?.apiKey || '');
+                    setKeyLabelDraft(matchingEntry?.label || '');
+                  }}
                   className={`px-2 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 border transition-colors ${
                     isCurrent
                       ? 'bg-slate-900 text-white border-slate-900 dark:bg-brand-600 dark:border-brand-500'
@@ -1594,7 +1758,8 @@ export const AiAssistantWidget: React.FC = () => {
                   if (val === '__custom__') return;
                   updateAiSettings((prev) => ({
                     ...prev,
-                    models: { ...prev.models, [aiSettings.activeProvider]: val },
+                    models: { ...prev.models, [prev.activeProvider]: val },
+                    updatedAt: Date.now(),
                   }));
                 }}
                 className="w-40 px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px] font-semibold text-slate-800 dark:text-slate-100"
@@ -1614,7 +1779,8 @@ export const AiAssistantWidget: React.FC = () => {
                 const val = e.target.value;
                 updateAiSettings((prev) => ({
                   ...prev,
-                  models: { ...prev.models, [aiSettings.activeProvider]: val },
+                  models: { ...prev.models, [prev.activeProvider]: val },
+                  updatedAt: Date.now(),
                 }));
               }}
               placeholder="Model ID (e.g. gpt-4o, claude-sonnet-4...)"
@@ -1629,61 +1795,76 @@ export const AiAssistantWidget: React.FC = () => {
               value={aiSettings.customBaseUrl || ''}
               onChange={(e) => {
                 const val = e.target.value;
-                updateAiSettings((prev) => ({ ...prev, customBaseUrl: val }));
+                updateAiSettings((prev) => ({ ...prev, customBaseUrl: val, updatedAt: Date.now() }));
               }}
               placeholder="Base URL (e.g. https://api.groq.com/openai/v1 or http://localhost:11434/v1)"
               className="w-full px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px] text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-brand-500"
             />
           )}
 
-          {/* API Key Input with Show/Hide, Clear, and Done */}
-          <div className="flex items-center gap-1.5">
-            <div className="relative flex-1 min-w-0">
-              <input
-                type={showRawKey ? 'text' : 'password'}
-                value={aiSettings.keys[aiSettings.activeProvider] || ''}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  updateAiSettings((prev) => ({
-                    ...prev,
-                    keys: { ...prev.keys, [aiSettings.activeProvider]: val },
-                  }));
-                }}
-                placeholder={`Paste ${activeProviderDef.label} API key...`}
-                className="w-full pl-2.5 pr-8 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-brand-500"
-              />
+          {/* Key Label + API Key Input with Auto-Save + Explicit Save Key */}
+          <div className="space-y-1.5">
+            <input
+              type="text"
+              value={keyLabelDraft}
+              onChange={(e) => setKeyLabelDraft(e.target.value)}
+              placeholder={`Optional Key Label (e.g. ${activeProviderDef.label.split(' ')[0]} Work Key)`}
+              className="w-full px-2.5 py-1 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-[11px] text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-brand-500"
+            />
+            <div className="flex items-center gap-1.5">
+              <div className="relative flex-1 min-w-0">
+                <input
+                  type={showRawKey ? 'text' : 'password'}
+                  value={keyInputDraft}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setKeyInputDraft(val);
+                    updateAiSettings((prev) => ({
+                      ...prev,
+                      keys: { ...prev.keys, [prev.activeProvider]: val },
+                      updatedAt: Date.now(),
+                    }));
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void commitKeyToVault(keyInputDraft, keyLabelDraft);
+                    }
+                  }}
+                  onBlur={() => {
+                    if (keyInputDraft.trim().length >= 16) {
+                      void commitKeyToVault(keyInputDraft, keyLabelDraft);
+                    }
+                  }}
+                  placeholder={`Paste ${activeProviderDef.label} API key...`}
+                  className="w-full pl-2.5 pr-8 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-brand-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowRawKey((v) => !v)}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
+                  title={showRawKey ? 'Hide key' : 'Show key'}
+                >
+                  {showRawKey ? <EyeOff size={13} /> : <Eye size={13} />}
+                </button>
+              </div>
               <button
                 type="button"
-                onClick={() => setShowRawKey((v) => !v)}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200"
-                title={showRawKey ? 'Hide key' : 'Show key'}
+                onClick={() => void commitKeyToVault(keyInputDraft, keyLabelDraft)}
+                className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1 shrink-0"
+                title="Save key to persistent vault"
               >
-                {showRawKey ? <EyeOff size={13} /> : <Eye size={13} />}
+                <Check size={12} /> Save Key
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowKeyConfig(false)}
+                className="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-600 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 text-[11px] font-bold"
+                title="Close panel"
+              >
+                Close
               </button>
             </div>
-            {(aiSettings.keys[aiSettings.activeProvider] || '').length > 0 && (
-              <button
-                type="button"
-                onClick={() =>
-                  updateAiSettings((prev) => ({
-                    ...prev,
-                    keys: { ...prev.keys, [aiSettings.activeProvider]: '' },
-                  }))
-                }
-                className="px-2 py-1.5 rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50 hover:bg-red-100 dark:bg-red-900/20 text-red-600 dark:text-red-300 text-[11px] font-bold"
-                title="Clear saved key for this provider"
-              >
-                Clear
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setShowKeyConfig(false)}
-              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1"
-              title="Done"
-            >
-              <Check size={12} /> Save
-            </button>
           </div>
         </div>
       )}

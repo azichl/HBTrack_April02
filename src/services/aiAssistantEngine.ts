@@ -1309,11 +1309,24 @@ export const AI_PROVIDERS: AiProviderDefinition[] = [
   },
 ];
 
+export interface SavedAiKeyEntry {
+  id: string;
+  label: string;
+  provider: AiProviderId;
+  model: string;
+  baseUrl?: string;
+  apiKey: string;
+  createdAt: string;
+  lastUsedAt?: string;
+}
+
 export interface AiModelSettings {
   activeProvider: AiProviderId;
+  activeKeyId?: string;
   keys: Partial<Record<AiProviderId, string>>;
   models: Partial<Record<AiProviderId, string>>;
   customBaseUrl?: string;
+  savedKeys?: SavedAiKeyEntry[];
 }
 
 const SYSTEM_ANALYST_PROMPT = `You are the RAF Tracking AI Analyst for the External Reserves Office (Asian Houbara Satellite Tracking & Field Operations).
