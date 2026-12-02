@@ -35,6 +35,7 @@ import {
 } from '../../../utils/formatting';
 import {
   AI_PROVIDERS,
+  AiAppAction,
   AiModelSettings,
   AiProviderId,
   analyzeBirdTrackMetrics,
@@ -59,6 +60,12 @@ import {
   exportGpxAnalysisPdf,
 } from '../../services/aiReportExporter';
 
+const LazyCustomMapProductionReport = React.lazy(() =>
+  import('../../../components/reports/CustomMapProductionReport').then((m) => ({
+    default: m.CustomMapProductionReport,
+  }))
+);
+
 type QuickToolTab = 'bird' | 'gpx' | 'report';
 
 interface ChatMetricBadge {
@@ -77,6 +84,10 @@ interface ChatMessage {
   rawUploadedTrack?: GarminTrack;
   fleetSummary?: FleetSummaryMetrics;
   mapFocus?: { lat: number; lon: number; zoom?: number; txId?: string };
+  qgisPdfResult?: { pttId: string; fileName: string; blobUrl: string; sizeKb: number };
+  pendingAction?: AiAppAction;
+  actionStatus?: 'pending' | 'applying' | 'applied' | 'cancelled' | 'error';
+  actionFeedback?: string;
 }
 
 const SETTINGS_STORAGE_KEY = 'raf_ai_model_settings';
@@ -138,6 +149,20 @@ export const AiAssistantWidget: React.FC = () => {
     alerts,
     garminTracks,
     addGarminTrack,
+    removeGarminTrack,
+    addTransmitter,
+    updateTransmitter,
+    deleteTransmitter,
+    setTransmitterStatus,
+    addBird,
+    updateBird,
+    deleteBird,
+    assignTransmitterToBird,
+    resolveAlert,
+    resolveAllAlerts,
+    currentUser,
+    currentUserRole,
+    currentUserPermissions,
     setActiveTab,
     setQgisConnectActiveTab,
     setSharedMapCenter,
@@ -150,6 +175,7 @@ export const AiAssistantWidget: React.FC = () => {
   const [showKeyConfig, setShowKeyConfig] = useState(false);
   const [showRawKey, setShowRawKey] = useState(false);
   const [aiSettings, setAiSettings] = useState<AiModelSettings>(() => loadSafeAiSettings());
+  const [qgisPdfJob, setQgisPdfJob] = useState<{ targetId: string; jobKey: string } | null>(null);
   const envGeminiKey = ((import.meta as any).env?.VITE_GEMINI_API_KEY) || '';
 
   const activeProviderDef =
@@ -189,7 +215,7 @@ export const AiAssistantWidget: React.FC = () => {
       id: 'welcome',
       role: 'assistant',
       timestamp: new Date().toISOString(),
-      text: `Hello! I am your **RAF Tracking AI Assistant**.\n\nI can:\n- **Analyze a bird track** over any date range (distance, bearing, GPS vs Doppler, stopovers, camp distance)\n- **Analyze any Garmin GPX track** (or upload a \`.gpx\` file right here)\n- **Generate PDF / Excel reports** or jump to **QGIS Map Reports**\n- Check **low batteries, mortality alerts, and field camps**`,
+      text: `Hello! I am your **RAF Tracking AI Assistant**.\n\nI can:\n- **Produce QGIS Connect PDF Map Reports** — just give me an ID (e.g. \`QGIS PDF 284108\`)\n- **Execute App Actions** — \`Add\`, \`Update\`, or \`Delete\` birds, transmitters, GPX tracks, or resolve alerts\n- **Analyze a bird track** over any date range or inspect **Garmin GPX tracks**\n- **Export PDF / Excel reports** & monitor batteries/alerts`,
     },
   ]);
 
@@ -365,9 +391,221 @@ export const AiAssistantWidget: React.FC = () => {
     });
   };
 
+  const isWorking = isBusy || Boolean(qgisPdfJob);
+
+  const triggerBlobDownload = (url: string, fileName: string) => {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+  };
+
+  const hasManagePermission = (kind: 'db' | 'alerts' | 'reports'): boolean => {
+    if (currentUserRole === 'Manager' || currentUserRole === 'Administrator') return true;
+    if (kind === 'alerts') return currentUserPermissions.includes('Manage Alerts');
+    if (kind === 'reports') return currentUserPermissions.includes('Generate Reports');
+    return (
+      currentUserPermissions.includes('Manage Database') ||
+      currentUserPermissions.includes('Manage Transmitters')
+    );
+  };
+
+  const startQgisPdfGeneration = (id: string) => {
+    if (!hasManagePermission('reports')) {
+      appendMessage({
+        role: 'assistant',
+        text: 'Permission denied: your account does not have **Generate Reports** access to produce QGIS Map PDFs.',
+      });
+      return;
+    }
+    const cleanId = normalizePttId(id);
+    if (!cleanId) {
+      appendMessage({
+        role: 'assistant',
+        text: 'Please specify a Bird Ring or PTT ID (for example: `QGIS PDF 284108`).',
+      });
+      return;
+    }
+    setQgisPdfJob({ targetId: cleanId, jobKey: `${cleanId}-${Date.now()}` });
+  };
+
+  const handleAutoQgisReady = (result: { blob: Blob; fileName: string; pttId: string }) => {
+    const blobUrl = URL.createObjectURL(result.blob);
+    triggerBlobDownload(blobUrl, result.fileName);
+    const sizeKb = Math.max(1, Math.round(result.blob.size / 1024));
+    setQgisPdfJob(null);
+    appendMessage({
+      role: 'assistant',
+      text: `### QGIS Connect Map Report Ready — PTT \`${result.pttId}\`\nGenerated and downloaded **${result.fileName}** (${sizeKb} KB).`,
+      qgisPdfResult: {
+        pttId: result.pttId,
+        fileName: result.fileName,
+        blobUrl,
+        sizeKb,
+      },
+    });
+  };
+
+  const handleAutoQgisError = (errMessage: string) => {
+    setQgisPdfJob(null);
+    appendMessage({
+      role: 'assistant',
+      text: `Could not generate QGIS Connect PDF map report: ${errMessage}`,
+    });
+  };
+
+  useEffect(() => {
+    if (!qgisPdfJob) return;
+    const timer = setTimeout(() => {
+      setQgisPdfJob(null);
+      appendMessage({
+        role: 'assistant',
+        text: `Timed out while rendering QGIS Map Report for **${qgisPdfJob.targetId}**. You can open **QGIS Connect** directly and click **Export PDF**.`,
+      });
+    }, 30000);
+    return () => clearTimeout(timer);
+  }, [qgisPdfJob]);
+
+  const executeAppAction = async (msgId: string, action: AiAppAction) => {
+    const permKind = action.actionType === 'resolve_alerts' ? 'alerts' : 'db';
+    if (!hasManagePermission(permKind)) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? { ...m, actionStatus: 'error', actionFeedback: 'Permission denied for this operation.' }
+            : m
+        )
+      );
+      return;
+    }
+
+    setMessages((prev) =>
+      prev.map((m) => (m.id === msgId ? { ...m, actionStatus: 'applying', actionFeedback: undefined } : m))
+    );
+
+    try {
+      const actorObj: any = {
+        id: currentUser?.uid || 'ai-assistant',
+        name: currentUser?.displayName || currentUser?.email || 'RAF AI Assistant',
+        email: currentUser?.email || '',
+        role: currentUserRole,
+        status: 'active',
+        permissions: currentUserPermissions,
+      };
+
+      switch (action.actionType) {
+        case 'add_transmitter': {
+          const pid = normalizePttId(action.payload.platform_id);
+          const duplicate = transmitters.find((t) => normalizePttId(t.platform_id) === pid);
+          if (duplicate) {
+            throw new Error(`Transmitter PTT ${pid} already exists.`);
+          }
+          await addTransmitter({
+            id: `trans-${pid}`,
+            platform_id: pid,
+            model: action.payload.model || 'SolarPTT',
+            status: action.payload.status || 'active',
+            derived_status: action.payload.derived_status || 'Active',
+            bird_id: '',
+            battery_voltage: action.payload.battery_voltage ?? 4.0,
+            last_fix: new Date().toISOString(),
+            duty_cycle: action.payload.duty_cycle || '12h ON/12h OFF',
+            program_region: action.payload.program_region || 'Central Asia',
+            site_location: action.payload.site_location || '',
+          });
+          break;
+        }
+        case 'update_transmitter': {
+          const docId = action.transmitterDocId;
+          if (!docId) throw new Error('Transmitter record not found.');
+          const { targetStatus, ...fieldUpdates } = action.payload;
+          if (targetStatus) {
+            await setTransmitterStatus(docId, targetStatus, actorObj);
+          }
+          if (Object.keys(fieldUpdates).length > 0) {
+            await updateTransmitter(docId, fieldUpdates);
+          }
+          break;
+        }
+        case 'delete_transmitter': {
+          if (!action.transmitterDocId) throw new Error('Transmitter record not found.');
+          await deleteTransmitter(action.transmitterDocId);
+          break;
+        }
+        case 'add_bird': {
+          const newId = `bird-${Date.now()}`;
+          await addBird({
+            id: newId,
+            ring_id: action.payload.ring_id,
+            species: action.payload.species || 'Asian Houbara Bustard',
+            sex: action.payload.sex || 'M',
+            release_location: action.payload.release_location || 'Central Asia',
+            release_lat: String(action.payload.release_lat || '40.8397'),
+            release_lon: String(action.payload.release_lon || '66.4387'),
+            release_date: new Date().toISOString().slice(0, 10),
+          });
+          break;
+        }
+        case 'update_bird': {
+          if (!action.birdDocId) throw new Error('Bird record not found.');
+          await updateBird(action.birdDocId, action.payload);
+          break;
+        }
+        case 'delete_bird': {
+          if (!action.birdDocId) throw new Error('Bird record not found.');
+          await deleteBird(action.birdDocId);
+          break;
+        }
+        case 'assign_bird': {
+          if (!action.transmitterDocId || !action.birdDocId) {
+            throw new Error('Transmitter or Bird record missing.');
+          }
+          assignTransmitterToBird(action.transmitterDocId, action.birdDocId);
+          break;
+        }
+        case 'delete_gpx': {
+          if (!action.gpxTrackId) throw new Error('Garmin GPX track not found.');
+          await removeGarminTrack(action.gpxTrackId);
+          break;
+        }
+        case 'resolve_alerts': {
+          if (action.payload.resolveAll) {
+            resolveAllAlerts();
+          } else {
+            const matching = alerts.filter(
+              (a) =>
+                a.status === 'active' &&
+                normalizePttId(a.transmitter_id) === normalizePttId(action.payload.platformId)
+            );
+            matching.forEach((a) => resolveAlert(a.id));
+          }
+          break;
+        }
+      }
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? { ...m, actionStatus: 'applied', actionFeedback: `Executed: ${action.title}` }
+            : m
+        )
+      );
+    } catch (err: any) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === msgId
+            ? { ...m, actionStatus: 'error', actionFeedback: err?.message || 'Action failed.' }
+            : m
+        )
+      );
+    }
+  };
+
   const handlePromptSubmit = async (promptOverride?: string) => {
     const raw = (promptOverride ?? inputText).trim();
-    if (!raw || isBusy) return;
+    if (!raw || isWorking) return;
     if (!promptOverride) setInputText('');
 
     appendMessage({ role: 'user', text: raw });
@@ -375,6 +613,21 @@ export const AiAssistantWidget: React.FC = () => {
 
     try {
       const intent = parseAiIntent(raw, { transmitters, birds, garminTracks });
+
+      if (intent.type === 'generate_qgis_pdf' && intent.platformId) {
+        startQgisPdfGeneration(intent.platformId);
+        return;
+      }
+
+      if (intent.type === 'app_action' && intent.appAction) {
+        appendMessage({
+          role: 'assistant',
+          text: `### Proposed App Action: ${intent.appAction.title}\n${intent.appAction.summary}`,
+          pendingAction: intent.appAction,
+          actionStatus: 'pending',
+        });
+        return;
+      }
 
       if (intent.type === 'analyze_bird' && intent.platformId) {
         await runBirdTrackAnalysis(intent.platformId, intent.startDate, intent.endDate, raw);
@@ -401,6 +654,10 @@ export const AiAssistantWidget: React.FC = () => {
           return;
         }
         if (intent.platformId) {
+          if (exportFmt === 'qgis') {
+            startQgisPdfGeneration(intent.platformId);
+            return;
+          }
           await runBirdTrackAnalysis(intent.platformId, intent.startDate, intent.endDate, raw, exportFmt);
           return;
         }
@@ -565,7 +822,12 @@ export const AiAssistantWidget: React.FC = () => {
   };
 
   const handleQuickReport = async (fmt: 'pdf' | 'excel' | 'qgis') => {
-    if (isBusy) return;
+    if (isWorking) return;
+    if (fmt === 'qgis' && selectedPtt && reportScope !== 'gpx') {
+      appendMessage({ role: 'user', text: `Produce QGIS Connect PDF map report for ${selectedPtt}` });
+      startQgisPdfGeneration(selectedPtt);
+      return;
+    }
     const scopeText =
       reportScope === 'bird'
         ? `PTT ${selectedPtt}`
@@ -1028,26 +1290,27 @@ export const AiAssistantWidget: React.FC = () => {
             <button
               type="button"
               onClick={() => handleQuickReport('pdf')}
-              disabled={isBusy}
-              className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold flex items-center gap-1"
+              disabled={isWorking}
+              className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-[11px] font-bold flex items-center gap-1"
             >
               <Download size={12} /> PDF
             </button>
             <button
               type="button"
               onClick={() => handleQuickReport('excel')}
-              disabled={isBusy}
-              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold flex items-center gap-1"
+              disabled={isWorking}
+              className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-[11px] font-bold flex items-center gap-1"
             >
               <FileSpreadsheet size={12} /> Excel
             </button>
             <button
               type="button"
               onClick={() => handleQuickReport('qgis')}
-              disabled={isBusy}
-              className="px-2.5 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-[11px] font-bold"
+              disabled={isWorking}
+              className="px-2.5 py-1.5 rounded-lg bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white text-[11px] font-bold"
+              title="Produce full QGIS Connect Map Report PDF"
             >
-              Map Report
+              QGIS PDF
             </button>
           </div>
         )}
@@ -1085,6 +1348,85 @@ export const AiAssistantWidget: React.FC = () => {
                 <ReactMarkdown>{msg.text}</ReactMarkdown>
               </div>
 
+              {/* App Action Confirmation Card (Add / Update / Delete / Assign / Resolve) */}
+              {msg.pendingAction && (
+                <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-700 space-y-2">
+                  {msg.actionStatus === 'pending' && (
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => executeAppAction(msg.id, msg.pendingAction!)}
+                        className={`px-2.5 py-1 rounded-lg text-white text-[10px] font-bold flex items-center gap-1 ${
+                          msg.pendingAction.destructive
+                            ? 'bg-red-600 hover:bg-red-700'
+                            : 'bg-emerald-600 hover:bg-emerald-700'
+                        }`}
+                      >
+                        <Check size={11} />
+                        {msg.pendingAction.destructive ? 'Confirm Delete' : 'Confirm & Apply'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setMessages((prev) =>
+                            prev.map((m) => (m.id === msg.id ? { ...m, actionStatus: 'cancelled' } : m))
+                          )
+                        }
+                        className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-600 bg-slate-50 dark:bg-slate-700 text-slate-600 dark:text-slate-200 text-[10px] font-bold"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                  {msg.actionStatus === 'applying' && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-bold text-brand-600">
+                      <Loader2 size={11} className="animate-spin" /> Applying action...
+                    </span>
+                  )}
+                  {msg.actionStatus === 'applied' && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold border border-emerald-200 dark:border-emerald-800">
+                      <Check size={11} /> {msg.actionFeedback || 'Applied'}
+                    </span>
+                  )}
+                  {msg.actionStatus === 'cancelled' && (
+                    <span className="inline-block px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-700 text-slate-500 text-[10px] font-semibold">
+                      Cancelled
+                    </span>
+                  )}
+                  {msg.actionStatus === 'error' && (
+                    <span className="inline-block px-2 py-0.5 rounded-md bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-300 text-[10px] font-bold border border-red-200 dark:border-red-800">
+                      {msg.actionFeedback || 'Failed'}
+                    </span>
+                  )}
+                </div>
+              )}
+
+              {/* QGIS Connect PDF Map Report Result Card */}
+              {msg.qgisPdfResult && (
+                <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-700 flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      triggerBlobDownload(msg.qgisPdfResult!.blobUrl, msg.qgisPdfResult!.fileName)
+                    }
+                    className="px-2.5 py-1 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-[10px] font-bold flex items-center gap-1"
+                  >
+                    <Download size={11} /> Download QGIS Map PDF ({msg.qgisPdfResult.sizeKb} KB)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedTransmitterIds([msg.qgisPdfResult!.pttId]);
+                      setQgisConnectActiveTab('reports');
+                      setActiveTab('QGIS Connect');
+                    }}
+                    className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-[10px] font-bold"
+                  >
+                    Open in QGIS Studio
+                  </button>
+                </div>
+              )}
+
               {/* Action Buttons on Bot Reply */}
               {msg.role === 'assistant' &&
                 (msg.birdAnalysis || msg.gpxAnalysis || msg.fleetSummary || msg.mapFocus) && (
@@ -1117,14 +1459,11 @@ export const AiAssistantWidget: React.FC = () => {
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            setSelectedTransmitterIds([msg.birdAnalysis!.platformId]);
-                            setQgisConnectActiveTab('reports');
-                            setActiveTab('QGIS Connect');
-                          }}
-                          className="px-2 py-1 rounded-lg bg-brand-600 hover:bg-brand-700 text-white text-[10px] font-bold"
+                          onClick={() => startQgisPdfGeneration(msg.birdAnalysis!.platformId)}
+                          disabled={isWorking}
+                          className="px-2 py-1 rounded-lg bg-brand-600 hover:bg-brand-700 disabled:opacity-50 text-white text-[10px] font-bold flex items-center gap-1"
                         >
-                          QGIS Report
+                          <FileText size={11} /> QGIS PDF
                         </button>
                       </>
                     )}
@@ -1184,28 +1523,59 @@ export const AiAssistantWidget: React.FC = () => {
           </div>
         ))}
 
-        {isBusy && (
+        {isWorking && (
           <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 px-2">
             <Loader2 size={14} className="animate-spin text-brand-600" />
-            <span>Analyzing telemetry &amp; generating insights...</span>
+            <span>
+              {qgisPdfJob
+                ? `Rendering QGIS Connect Map Report PDF for ${qgisPdfJob.targetId}...`
+                : 'Analyzing telemetry & generating insights...'}
+            </span>
           </div>
         )}
         <div ref={scrollEndRef} />
       </div>
 
+      {/* Off-screen QGIS Connect Map Report Renderer (active only during AI PDF job) */}
+      {qgisPdfJob && (
+        <div
+          aria-hidden="true"
+          style={{
+            position: 'fixed',
+            left: '-12000px',
+            top: 0,
+            width: '1200px',
+            height: '960px',
+            overflow: 'hidden',
+            opacity: 0.01,
+            pointerEvents: 'none',
+            zIndex: -1,
+          }}
+        >
+          <React.Suspense fallback={null}>
+            <LazyCustomMapProductionReport
+              key={qgisPdfJob.jobKey}
+              autoGenerateForId={qgisPdfJob.targetId}
+              onAutoPdfReady={handleAutoQgisReady}
+              onAutoPdfError={handleAutoQgisError}
+            />
+          </React.Suspense>
+        </div>
+      )}
+
       {/* Quick Prompt Suggestions */}
       <div className="px-3 py-1.5 bg-white dark:bg-slate-900 border-t border-slate-100 dark:border-slate-800 flex items-center gap-1.5 overflow-x-auto scrollbar-hide shrink-0">
         {[
+          { label: 'QGIS PDF', prompt: `QGIS PDF ${selectedPtt || '244289'}` },
           { label: 'Fleet Summary', prompt: 'Show fleet summary' },
           { label: 'Low Battery', prompt: 'Show low battery transmitters' },
           { label: 'Active Alerts', prompt: 'Show active alerts' },
-          { label: 'Field Camps', prompt: 'List field camps' },
         ].map((chip) => (
           <button
             key={chip.label}
             type="button"
             onClick={() => handlePromptSubmit(chip.prompt)}
-            disabled={isBusy}
+            disabled={isWorking}
             className="px-2.5 py-1 rounded-full bg-slate-100 hover:bg-brand-50 dark:bg-slate-800 dark:hover:bg-slate-700 text-[10px] font-bold text-slate-700 dark:text-slate-300 border border-slate-200/80 dark:border-slate-700 whitespace-nowrap transition-colors"
           >
             {chip.label}
@@ -1231,7 +1601,7 @@ export const AiAssistantWidget: React.FC = () => {
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          disabled={isBusy}
+          disabled={isWorking}
           className="p-2 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-orange-600 hover:bg-orange-50 dark:hover:bg-slate-800 transition-colors shrink-0"
           title="Attach Garmin .gpx file to analyze"
         >
@@ -1241,12 +1611,12 @@ export const AiAssistantWidget: React.FC = () => {
           type="text"
           value={inputText}
           onChange={(e) => setInputText(e.target.value)}
-          placeholder="Ask AI: 'Analyze 284108 last 14 days', 'Garmin GPX', 'PDF report'..."
+          placeholder="Ask AI: 'QGIS PDF 284108', 'Add PTT 299100', 'Update 284108 status Static test'..."
           className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 border border-transparent focus:border-brand-400 text-xs text-slate-800 dark:text-slate-100 outline-none"
         />
         <button
           type="submit"
-          disabled={!inputText.trim() || isBusy}
+          disabled={!inputText.trim() || isWorking}
           className="p-2 rounded-xl bg-brand-600 hover:bg-brand-700 disabled:opacity-40 text-white transition-colors shrink-0"
           title="Send"
         >

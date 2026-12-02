@@ -785,9 +785,17 @@ export interface ReportThemeColors {
 
 export interface CustomMapProductionReportProps {
   onBack?: () => void;
+  autoGenerateForId?: string;
+  onAutoPdfReady?: (result: { blob: Blob; fileName: string; pttId: string }) => void;
+  onAutoPdfError?: (errorMessage: string) => void;
 }
 
-export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps> = ({ onBack }) => {
+export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps> = ({
+  onBack,
+  autoGenerateForId,
+  onAutoPdfReady,
+  onAutoPdfError
+}) => {
   const { 
     transmitters = [], 
     birds = [], 
@@ -861,11 +869,16 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     setCustomAnnotations(prev => prev.map(a => a.id === id ? { ...a, lat, lon } : a));
   };
 
-  // Selected Transmitter (defaults to 244289 as requested)
+  // Selected Transmitter (defaults to autoGenerateForId if provided, else exportedMapView / 244289)
   const initialPtt = useMemo(() => {
+    if (autoGenerateForId) {
+      const resolved = resolveBirdOrTransmitter(autoGenerateForId, transmitters, birds);
+      if (resolved.pttId && resolved.pttId !== 'NA') return resolved.pttId;
+      return autoGenerateForId;
+    }
     if (exportedMapView?.transmitterId) return exportedMapView.transmitterId;
     return '244289';
-  }, [exportedMapView]);
+  }, [autoGenerateForId, transmitters, birds, exportedMapView]);
 
   const initialNearestCamp = useMemo(() => {
     let nearest = FIXED_FIELD_CAMPS[0];
@@ -1157,6 +1170,8 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
 
   // Loading & Customization State
   const [isLoadingTelemetry, setIsLoadingTelemetry] = useState<boolean>(false);
+  const [loadedTelemetryForPtt, setLoadedTelemetryForPtt] = useState<string | null>(null);
+  const autoExportFiredForRef = useRef<string | null>(null);
   const [isExportingPdf, setIsExportingPdf] = useState<boolean>(false);
   const [isExportingPng, setIsExportingPng] = useState<boolean>(false);
   const [isReportFullscreen, setIsReportFullscreen] = useState<boolean>(false);
@@ -2585,6 +2600,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       setHistoryUploadNotice('حدث خطأ أثناء تحميل السجل.');
     } finally {
       setIsLoadingTelemetry(false);
+      setLoadedTelemetryForPtt(pttId);
     }
   }, [selectedPttId, transmitters, birds, positions, exportedMapView]);
 
@@ -3804,6 +3820,29 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     return `${datePart}_${transmitterPart}_${suffix}`;
   };
 
+  const waitForMapReady = useCallback(async () => {
+    if (mapDisplayMode === 'interactive' && mapInstance) {
+      await leafletIdle(mapInstance);
+    } else if (mapDisplayMode === 'live') {
+      const checkReady = () => !!reportContainerRef.current?.querySelector('.rpt-mapframe [data-map-ready="1"]');
+      if (!checkReady()) {
+        await new Promise<void>((resolve) => {
+          let elapsed = 0;
+          const interval = setInterval(() => {
+            elapsed += 60;
+            if (checkReady() || elapsed >= 8000) {
+              clearInterval(interval);
+              resolve();
+            }
+          }, 60);
+        });
+      }
+      if (mapInstance) {
+        await leafletIdle(mapInstance);
+      }
+    }
+  }, [mapDisplayMode, mapInstance]);
+
   const handleExportPdf = async () => {
     if (!reportContainerRef.current) return;
     setIsExportingPdf(true);
@@ -3815,29 +3854,6 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       if (mapInstance) mapInstance.invalidateSize();
       const element = reportContainerRef.current;
       if (!element) return;
-
-      const waitForMapReady = async () => {
-        if (mapDisplayMode === 'interactive' && mapInstance) {
-          await leafletIdle(mapInstance);
-        } else if (mapDisplayMode === 'live') {
-          const checkReady = () => !!reportContainerRef.current?.querySelector('.rpt-mapframe [data-map-ready="1"]');
-          if (!checkReady()) {
-            await new Promise<void>((resolve) => {
-              let elapsed = 0;
-              const interval = setInterval(() => {
-                elapsed += 60;
-                if (checkReady() || elapsed >= 8000) {
-                  clearInterval(interval);
-                  resolve();
-                }
-              }, 60);
-            });
-          }
-          if (mapInstance) {
-            await leafletIdle(mapInstance);
-          }
-        }
-      };
 
       const exportFileName = getExportFileName();
       await exportReport(element, {
@@ -3867,29 +3883,6 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       const element = reportContainerRef.current;
       if (!element) return;
 
-      const waitForMapReady = async () => {
-        if (mapDisplayMode === 'interactive' && mapInstance) {
-          await leafletIdle(mapInstance);
-        } else if (mapDisplayMode === 'live') {
-          const checkReady = () => !!reportContainerRef.current?.querySelector('.rpt-mapframe [data-map-ready="1"]');
-          if (!checkReady()) {
-            await new Promise<void>((resolve) => {
-              let elapsed = 0;
-              const interval = setInterval(() => {
-                elapsed += 60;
-                if (checkReady() || elapsed >= 8000) {
-                  clearInterval(interval);
-                  resolve();
-                }
-              }, 60);
-            });
-          }
-          if (mapInstance) {
-            await leafletIdle(mapInstance);
-          }
-        }
-      };
-
       const exportFileName = getExportFileName();
       await exportReport(element, {
         fileName: exportFileName,
@@ -3905,6 +3898,68 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       setIsExportingPng(false);
     }
   };
+
+  // Sync selectedPttId when autoGenerateForId changes
+  useEffect(() => {
+    if (!autoGenerateForId) {
+      autoExportFiredForRef.current = null;
+      return;
+    }
+    const resolved = resolveBirdOrTransmitter(autoGenerateForId, transmitters, birds);
+    const targetPtt = resolved.pttId && resolved.pttId !== 'NA' ? resolved.pttId : autoGenerateForId;
+    if (targetPtt && targetPtt !== selectedPttId) {
+      setSelectedPttId(targetPtt);
+    }
+  }, [autoGenerateForId, transmitters, birds, selectedPttId]);
+
+  // Headless automated QGIS PDF generation when invoked from AI Assistant
+  useEffect(() => {
+    if (!autoGenerateForId || !onAutoPdfReady) return;
+    const resolved = resolveBirdOrTransmitter(autoGenerateForId, transmitters, birds);
+    const targetPtt = resolved.pttId && resolved.pttId !== 'NA' ? resolved.pttId : autoGenerateForId;
+    if (!targetPtt || selectedPttId !== targetPtt || isLoadingTelemetry || loadedTelemetryForPtt !== targetPtt) {
+      return;
+    }
+    if (autoExportFiredForRef.current === targetPtt) return;
+
+    let cancelled = false;
+    const run = async () => {
+      try {
+        if (mapInstance) mapInstance.invalidateSize();
+        await new Promise((r) => setTimeout(r, 900));
+        if (cancelled) return;
+        const node = reportContainerRef.current;
+        if (!node) throw new Error('QGIS report container is not mounted.');
+        autoExportFiredForRef.current = targetPtt;
+        const blob = await generateReportPdfBlob(node, waitForMapReady);
+        if (cancelled) return;
+        onAutoPdfReady({
+          blob,
+          fileName: `${getExportFileName()}.pdf`,
+          pttId: targetPtt,
+        });
+      } catch (err: any) {
+        if (!cancelled) {
+          onAutoPdfError?.(err?.message || 'Failed to generate QGIS Connect PDF map report.');
+        }
+      }
+    };
+    run();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    autoGenerateForId,
+    onAutoPdfReady,
+    onAutoPdfError,
+    transmitters,
+    birds,
+    selectedPttId,
+    isLoadingTelemetry,
+    loadedTelemetryForPtt,
+    mapInstance,
+    waitForMapReady,
+  ]);
 
   return (
     <div className={

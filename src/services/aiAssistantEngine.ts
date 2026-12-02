@@ -14,11 +14,36 @@ export type AiIntentType =
   | 'analyze_bird'
   | 'analyze_gpx'
   | 'generate_report'
+  | 'generate_qgis_pdf'
+  | 'app_action'
   | 'fleet_summary'
   | 'low_battery'
   | 'alerts_summary'
   | 'camp_query'
   | 'general_qa';
+
+export type AiAppActionType =
+  | 'add_transmitter'
+  | 'update_transmitter'
+  | 'delete_transmitter'
+  | 'add_bird'
+  | 'update_bird'
+  | 'delete_bird'
+  | 'assign_bird'
+  | 'delete_gpx'
+  | 'resolve_alerts';
+
+export interface AiAppAction {
+  actionType: AiAppActionType;
+  destructive: boolean;
+  title: string;
+  summary: string;
+  targetId?: string;
+  transmitterDocId?: string;
+  birdDocId?: string;
+  gpxTrackId?: string;
+  payload: Record<string, any>;
+}
 
 export interface ParsedAiIntent {
   type: AiIntentType;
@@ -31,6 +56,7 @@ export interface ParsedAiIntent {
   format?: 'pdf' | 'excel' | 'qgis' | 'summary';
   isBirdReport?: boolean;
   isGpxReport?: boolean;
+  appAction?: AiAppAction;
 }
 
 export interface StopoverCluster {
@@ -254,6 +280,266 @@ function parseDateTokens(text: string, now = new Date()): { startDate: Date; end
   return { startDate, endDate, dateLabel: 'Last 30 days' };
 }
 
+function normalizeTargetStatus(raw: string): 'Active' | 'Potential Mortality' | 'Inactive' | 'Static test' | 'Dead' | null {
+  const s = raw.toLowerCase().trim();
+  if (/potential[\s_]*mortality|mortality|موت محتمل/.test(s)) return 'Potential Mortality';
+  if (/static[\s_]*test|static|اختبار/.test(s)) return 'Static test';
+  if (/inactive|غير نشط|متوقف/.test(s)) return 'Inactive';
+  if (/dead|deceased|نافق|ميت/.test(s)) return 'Dead';
+  if (/active|alive|حي|نشط/.test(s)) return 'Active';
+  return null;
+}
+
+function extractKeyedString(prompt: string, keys: string[]): string | undefined {
+  for (const k of keys) {
+    const quoted = prompt.match(new RegExp(`(?:${k})\\s*[:=]?\\s*"([^"]+)"`, 'i'));
+    if (quoted?.[1]) return quoted[1].trim();
+    const unquoted = prompt.match(
+      new RegExp(`(?:${k})\\s*(?:to|is|=|:)?\\s+([A-Za-z0-9_.\\/-]+(?:\\s+[A-Za-z0-9_.\\/-]+){0,2})`, 'i')
+    );
+    if (unquoted?.[1]) {
+      return unquoted[1]
+        .replace(/\b(?:status|model|battery|voltage|region|site|location|sex|species|lat|lon|to|with)\b.*$/i, '')
+        .trim();
+    }
+  }
+  return undefined;
+}
+
+export function parseAppAction(
+  prompt: string,
+  context: {
+    transmitters: Transmitter[];
+    birds: Bird[];
+    garminTracks: GarminTrack[];
+  },
+  matchedPlatformId?: string,
+  matchedGpx?: string
+): AiAppAction | null {
+  const lower = prompt.toLowerCase();
+
+  // 1. Resolve alerts
+  if (/\b(resolve|clear|close|dismiss|حل)\b/i.test(lower) && /\b(alert|alerts|تنبيه|إنذار)\b/i.test(lower)) {
+    const targetPtt = matchedPlatformId;
+    return {
+      actionType: 'resolve_alerts',
+      destructive: false,
+      title: targetPtt ? `Resolve Alerts for PTT ${targetPtt}` : 'Resolve All Active Alerts',
+      summary: targetPtt
+        ? `Mark all active alerts for transmitter **${targetPtt}** as resolved.`
+        : 'Mark **all active alerts** in the system as resolved.',
+      targetId: targetPtt,
+      payload: { platformId: targetPtt, resolveAll: !targetPtt },
+    };
+  }
+
+  // Match Bird by ring_id or explicit ring token
+  let matchedBird: Bird | undefined;
+  for (const b of context.birds) {
+    if (b.ring_id && lower.includes(b.ring_id.toLowerCase())) {
+      matchedBird = b;
+      break;
+    }
+  }
+
+  const matchedTx = matchedPlatformId
+    ? context.transmitters.find((t) => normalizePttId(t.platform_id) === normalizePttId(matchedPlatformId))
+    : undefined;
+
+  // 2. Link / Assign transmitter to bird
+  if (/\b(assign|link|connect|pair|ربط|تعيين)\b/i.test(lower) && matchedTx && matchedBird) {
+    return {
+      actionType: 'assign_bird',
+      destructive: false,
+      title: `Assign PTT ${matchedTx.platform_id} → Bird ${matchedBird.ring_id}`,
+      summary: `Link transmitter **${matchedTx.platform_id}** to bird **${matchedBird.ring_id || matchedBird.id}**.`,
+      targetId: matchedTx.platform_id,
+      transmitterDocId: matchedTx.id,
+      birdDocId: matchedBird.id,
+      payload: { transmitterId: matchedTx.id, birdId: matchedBird.id },
+    };
+  }
+
+  const isDelete = /\b(delete|remove|erase|drop|حذف|إزالة)\b/i.test(lower);
+  const isAdd = /\b(add|create|new|register|insert|إضافة|تسجيل)\b/i.test(lower);
+  const isUpdate = /\b(update|edit|modify|change|set|mark|rename|تعديل|تحديث|تغيير)\b/i.test(lower);
+
+  const mentionsTx = /\b(transmitter|ptt|device|tracker|collar|جهاز)\b/i.test(lower);
+  const mentionsBird = /\b(bird|ring|houbara|طائر|حجل)\b/i.test(lower);
+  const mentionsGpx = /\b(gpx|garmin|track)\b/i.test(lower);
+
+  // 3. Delete Actions
+  if (isDelete) {
+    if ((mentionsGpx || matchedGpx) && !matchedTx && !matchedBird) {
+      const gpx = context.garminTracks.find((g) => g.id === matchedGpx) || context.garminTracks[0];
+      if (gpx) {
+        return {
+          actionType: 'delete_gpx',
+          destructive: true,
+          title: `Delete Garmin GPX: ${gpx.name}`,
+          summary: `Permanently delete Garmin GPX track **${gpx.name}** (${gpx.distanceKm} km) from Firestore and Live Map.`,
+          targetId: gpx.id,
+          gpxTrackId: gpx.id,
+          payload: { trackId: gpx.id, name: gpx.name },
+        };
+      }
+    }
+
+    if (mentionsBird && (matchedBird || !mentionsTx)) {
+      if (matchedBird) {
+        return {
+          actionType: 'delete_bird',
+          destructive: true,
+          title: `Delete Bird ${matchedBird.ring_id || matchedBird.id}`,
+          summary: `Permanently remove bird **${matchedBird.ring_id || matchedBird.id}** (${matchedBird.species}) from Database.`,
+          targetId: matchedBird.ring_id || matchedBird.id,
+          birdDocId: matchedBird.id,
+          payload: { birdId: matchedBird.id, ringId: matchedBird.ring_id },
+        };
+      }
+    }
+
+    if (matchedTx || (mentionsTx && matchedPlatformId)) {
+      if (matchedTx) {
+        return {
+          actionType: 'delete_transmitter',
+          destructive: true,
+          title: `Delete Transmitter PTT ${matchedTx.platform_id}`,
+          summary: `Permanently remove transmitter **${matchedTx.platform_id}** (${matchedTx.model}) from Firestore Database.`,
+          targetId: matchedTx.platform_id,
+          transmitterDocId: matchedTx.id,
+          payload: { docId: matchedTx.id, platformId: matchedTx.platform_id },
+        };
+      }
+    }
+  }
+
+  // 4. Add Actions
+  if (isAdd) {
+    if (mentionsBird && !mentionsTx) {
+      const ringMatch = prompt.match(/\b([A-Z]{1,4}-\d{4}-\d{1,5}|[A-Z0-9]{2,6}-\d{2,5})\b/i);
+      const ringId =
+        extractKeyedString(prompt, ['ring(?:_id)?']) ||
+        (ringMatch ? ringMatch[1].toUpperCase() : undefined) ||
+        `HB-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`;
+
+      const sexMatch = lower.match(/\b(male|female|sex\s*[:=]?\s*[mf])\b/i);
+      const sex: 'M' | 'F' = sexMatch
+        ? sexMatch[1].toLowerCase().startsWith('f') || sexMatch[1].toLowerCase().endsWith('f')
+          ? 'F'
+          : 'M'
+        : 'M';
+
+      const coordMatch = prompt.match(/(-?\d{1,2}\.\d{2,6})\s*[,\s]\s*(-?\d{1,3}\.\d{2,6})/);
+      const releaseLat = coordMatch ? coordMatch[1] : '40.8397';
+      const releaseLon = coordMatch ? coordMatch[2] : '66.4387';
+      const species = extractKeyedString(prompt, ['species']) || 'Asian Houbara Bustard';
+      const releaseLocation =
+        extractKeyedString(prompt, ['location', 'site', 'region']) || 'Kyzylkum / Central Asia';
+
+      return {
+        actionType: 'add_bird',
+        destructive: false,
+        title: `Add Bird: ${ringId}`,
+        summary: `Create bird **${ringId}** · Species: **${species}** · Sex: **${sex}** · Release: **${releaseLocation}** (\`${releaseLat}, ${releaseLon}\`).`,
+        targetId: ringId,
+        payload: {
+          ring_id: ringId,
+          species,
+          sex,
+          release_location: releaseLocation,
+          release_lat: releaseLat,
+          release_lon: releaseLon,
+        },
+      };
+    }
+
+    if (mentionsTx && matchedPlatformId) {
+      const model = extractKeyedString(prompt, ['model']) || 'SolarPTT';
+      const region = extractKeyedString(prompt, ['region']) || 'Central Asia';
+      const site = extractKeyedString(prompt, ['site', 'location']) || '';
+      const voltMatch = prompt.match(/(?:battery|volt(?:age)?)\s*[:=]?\s*(\d(?:\.\d{1,2})?)/i);
+      const batteryVoltage = voltMatch ? Number(voltMatch[1]) : 4.0;
+      const targetStatus = normalizeTargetStatus(prompt) || 'Active';
+
+      return {
+        actionType: 'add_transmitter',
+        destructive: false,
+        title: `Add Transmitter: PTT ${matchedPlatformId}`,
+        summary: `Register transmitter **${matchedPlatformId}** · Model: **${model}** · Status: **${targetStatus}** · Battery: **${batteryVoltage}V**.`,
+        targetId: matchedPlatformId,
+        payload: {
+          platform_id: matchedPlatformId,
+          model,
+          status: targetStatus === 'Active' ? 'active' : targetStatus.toLowerCase(),
+          derived_status: targetStatus,
+          battery_voltage: batteryVoltage,
+          program_region: region,
+          site_location: site,
+          duty_cycle: '12h ON/12h OFF',
+        },
+      };
+    }
+  }
+
+  // 5. Update Actions
+  if (isUpdate && (matchedTx || matchedBird)) {
+    if (matchedBird && (mentionsBird || !matchedTx)) {
+      const updates: Record<string, any> = {};
+      const species = extractKeyedString(prompt, ['species']);
+      if (species) updates.species = species;
+      const releaseLoc = extractKeyedString(prompt, ['location', 'site', 'region']);
+      if (releaseLoc) updates.release_location = releaseLoc;
+      if (/\b(female|sex\s*[:=]?\s*f)\b/i.test(lower)) updates.sex = 'F';
+      else if (/\b(male|sex\s*[:=]?\s*m)\b/i.test(lower)) updates.sex = 'M';
+
+      if (Object.keys(updates).length > 0) {
+        return {
+          actionType: 'update_bird',
+          destructive: false,
+          title: `Update Bird ${matchedBird.ring_id || matchedBird.id}`,
+          summary: `Update bird **${matchedBird.ring_id || matchedBird.id}**: ${Object.entries(updates)
+            .map(([k, v]) => `${k} → **${v}**`)
+            .join(', ')}.`,
+          targetId: matchedBird.ring_id || matchedBird.id,
+          birdDocId: matchedBird.id,
+          payload: updates,
+        };
+      }
+    }
+
+    if (matchedTx) {
+      const updates: Record<string, any> = {};
+      const targetStatus = normalizeTargetStatus(prompt);
+      if (targetStatus) updates.targetStatus = targetStatus;
+      const voltMatch = prompt.match(/(?:battery|volt(?:age)?)\s*(?:to|is|=|:)?\s*(\d(?:\.\d{1,2})?)/i);
+      if (voltMatch) updates.battery_voltage = Number(voltMatch[1]);
+      const model = extractKeyedString(prompt, ['model']);
+      if (model) updates.model = model;
+      const region = extractKeyedString(prompt, ['region']);
+      if (region) updates.program_region = region;
+      const site = extractKeyedString(prompt, ['site', 'location']);
+      if (site) updates.site_location = site;
+
+      if (Object.keys(updates).length > 0) {
+        return {
+          actionType: 'update_transmitter',
+          destructive: false,
+          title: `Update PTT ${matchedTx.platform_id}`,
+          summary: `Update transmitter **${matchedTx.platform_id}**: ${Object.entries(updates)
+            .map(([k, v]) => `${k === 'targetStatus' ? 'Status' : k} → **${v}**`)
+            .join(', ')}.`,
+          targetId: matchedTx.platform_id,
+          transmitterDocId: matchedTx.id,
+          payload: updates,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
 export function parseAiIntent(
   prompt: string,
   context: {
@@ -328,14 +614,44 @@ export function parseAiIntent(
   // Format preference
   let format: ParsedAiIntent['format'] = 'summary';
   if (/\b(excel|xlsx|spreadsheet|csv)\b/i.test(lower)) format = 'excel';
+  else if (/\b(qgis|map\s*report|map\s*pdf|carte|خريطة)\b/i.test(lower)) format = 'qgis';
   else if (/\b(pdf|print|document)\b/i.test(lower)) format = 'pdf';
-  else if (/\b(qgis|map report|carte)\b/i.test(lower)) format = 'qgis';
+
+  const wantsQgisMapReport =
+    Boolean(matchedPlatformId) &&
+    (/\b(qgis|map\s*report|map\s*pdf|carte|خريطة)\b/i.test(lower) ||
+      (/\b(produce|send|make|generate|create)\b/i.test(lower) && /\b(map|qgis)\b/i.test(lower)));
+
+  if (wantsQgisMapReport) {
+    return {
+      type: 'generate_qgis_pdf',
+      platformId: matchedPlatformId,
+      format: 'qgis',
+      startDate,
+      endDate,
+      dateLabel,
+    };
+  }
+
+  // Check CRUD / app action intents before general reporting/analysis
+  const parsedAction = parseAppAction(prompt, context, matchedPlatformId, matchedGpx);
+  if (parsedAction) {
+    return {
+      type: 'app_action',
+      platformId: matchedPlatformId,
+      gpxTrackNameOrId: matchedGpx,
+      startDate,
+      endDate,
+      dateLabel,
+      appAction: parsedAction,
+    };
+  }
 
   const wantsGpx =
     Boolean(matchedGpx) ||
     /\b(gpx|garmin|drivesmart|off-road|road track|ground track)\b/i.test(lower);
   const wantsReport =
-    /\b(report|rapport|make report|generate report|export|تقرير|إنشاء تقرير)\b/i.test(lower) ||
+    /\b(report|rapport|make report|generate report|produce report|export|تقرير|إنشاء تقرير)\b/i.test(lower) ||
     format === 'pdf' ||
     format === 'excel' ||
     format === 'qgis';

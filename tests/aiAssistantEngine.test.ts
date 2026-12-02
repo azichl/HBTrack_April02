@@ -269,4 +269,51 @@ describe('aiAssistantEngine', () => {
 
     fetchSpy.mockRestore();
   });
+
+  it('parses QGIS Connect PDF map report and CRUD app actions cleanly', () => {
+    const ctx = { transmitters: mockTransmitters, birds: mockBirds, garminTracks: [mockGpxTrack] };
+
+    const qgisByPtt = parseAiIntent('Produce QGIS Connect report for 284108', ctx);
+    expect(qgisByPtt.type).toBe('generate_qgis_pdf');
+    expect(qgisByPtt.platformId).toBe('284108');
+
+    const qgisByRing = parseAiIntent('Send me PDF map report HB-2025-108', ctx);
+    expect(qgisByRing.type).toBe('generate_qgis_pdf');
+    expect(qgisByRing.platformId).toBe('284108');
+
+    const addTx = parseAiIntent('Add transmitter 299100 model SolarPTT battery 3.98 region Uzbekistan', ctx);
+    expect(addTx.type).toBe('app_action');
+    expect(addTx.appAction?.actionType).toBe('add_transmitter');
+    expect(addTx.appAction?.destructive).toBe(false);
+    expect(addTx.appAction?.payload.platform_id).toBe('299100');
+    expect(addTx.appAction?.payload.battery_voltage).toBe(3.98);
+
+    const updateTx = parseAiIntent('Update PTT 284108 status Static test', ctx);
+    expect(updateTx.type).toBe('app_action');
+    expect(updateTx.appAction?.actionType).toBe('update_transmitter');
+    expect(updateTx.appAction?.payload.targetStatus).toBe('Static test');
+
+    const delTx = parseAiIntent('Delete transmitter 242091', ctx);
+    expect(delTx.type).toBe('app_action');
+    expect(delTx.appAction?.actionType).toBe('delete_transmitter');
+    expect(delTx.appAction?.destructive).toBe(true);
+    expect(delTx.appAction?.transmitterDocId).toBe('t2');
+
+    const addBird = parseAiIntent('Add bird HB-2026-09 species Asian Houbara sex F at 40.84, 66.44', ctx);
+    expect(addBird.type).toBe('app_action');
+    expect(addBird.appAction?.actionType).toBe('add_bird');
+    expect(addBird.appAction?.payload.ring_id).toBe('HB-2026-09');
+    expect(addBird.appAction?.payload.sex).toBe('F');
+
+    const assign = parseAiIntent('Assign PTT 284108 to bird HB-2025-108', ctx);
+    expect(assign.type).toBe('app_action');
+    expect(assign.appAction?.actionType).toBe('assign_bird');
+    expect(assign.appAction?.transmitterDocId).toBe('t1');
+    expect(assign.appAction?.birdDocId).toBe('b1');
+
+    const delGpx = parseAiIntent('Delete Garmin track M36 Desert Patrol', ctx);
+    expect(delGpx.type).toBe('app_action');
+    expect(delGpx.appAction?.actionType).toBe('delete_gpx');
+    expect(delGpx.appAction?.gpxTrackId).toBe('gpx-m36-road');
+  });
 });
