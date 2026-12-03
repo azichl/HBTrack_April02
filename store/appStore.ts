@@ -2,7 +2,7 @@ import { create } from 'zustand';
 import { persist, createJSONStorage } from 'zustand/middleware';
 import { Alert, Bird, Transmitter, KPI, Position, User, ArgosMessage, ArgosDevice, StaticTestPeriod, StatusHistoryRecord, QGISLayer, QGISLayerStyle } from '../types';
 
-import { collection, query, where, getDocs, writeBatch, limit, orderBy } from 'firebase/firestore';
+import { collection, doc, query, where, getDocs, writeBatch, limit, orderBy } from 'firebase/firestore';
 import { db } from '../firebase';
 import { logUserActivity } from '../services/activityLogger';
 import { evaluateTransmitterStatus } from '../utils/statusCalculator';
@@ -42,7 +42,7 @@ import {
 } from '../src/data/repository/birds';
 import { normalizePttId } from '../src/data/repository/pttNormalizer';
 import { notifyError, notifySuccess } from '../src/data/repository/toast';
-import { trackedGetDocs } from '../src/perf/firestoreTracked';
+import { trackedGetDocs, trackedGetDoc } from '../src/perf/firestoreTracked';
 
 
 const safeParseDate = (ts: any): number => {
@@ -120,6 +120,7 @@ interface AppState {
   setActiveGeeLayer: (layer: 'ndvi' | 'lst' | 'savi' | 'ndwi' | null) => void;
 
   qgisLayers: QGISLayer[];
+  qgisLayersLoaded: boolean;
   qgisGeoJSONCache: Record<string, any>;
   setQGISLayers: (layers: QGISLayer[]) => void;
   addQGISLayer: (layer: QGISLayer) => void;
@@ -130,10 +131,11 @@ interface AppState {
 
   // Garmin GPS Trajets (GPX)
   garminTracks: GarminTrack[];
+  garminTracksLoaded: boolean;
   setGarminTracks: (tracks: GarminTrack[]) => void;
   addGarminTrack: (track: GarminTrack) => Promise<void>;
   removeGarminTrack: (id: string) => Promise<void>;
-  loadGarminTracksAction: () => Promise<void>;
+  loadGarminTracksAction: (force?: boolean) => Promise<void>;
 
   // Shared Map State (Synchronized between Live Map & GEE Map)
   sharedMapCenter: [number, number];
@@ -274,7 +276,7 @@ interface AppState {
   initializeFromFirestore: () => Promise<void>;
   purgeZeroCoordinates: () => Promise<void>;
   recalculateTransmitterStatuses: (onProgress?: (msg: string) => void) => Promise<void>;
-  refreshMonitoringData: (onProgress?: (msg: string) => void) => Promise<{ transmittersCount: number; birdsCount: number; positionsCount: number }>;
+  refreshMonitoringData: (onProgress?: (msg: string) => void, options?: { checkAllPerTransmitter?: boolean; skipReconcile?: boolean }) => Promise<{ transmittersCount: number; birdsCount: number; positionsCount: number }>;
   subscribeToLivePositions: () => () => void;
 
   // Danger Zone — Collection Clearing
@@ -845,9 +847,10 @@ export const useAppStore = create<AppState>()(
       setQgisConnectActiveTab: (tab) => set({ qgisConnectActiveTab: tab }),
       
       qgisLayers: [],
+      qgisLayersLoaded: false,
       qgisGeoJSONCache: {},
-      setQGISLayers: (layers) => set({ qgisLayers: layers }),
-      addQGISLayer: (layer) => set((state) => ({ qgisLayers: [...state.qgisLayers, layer] })),
+      setQGISLayers: (layers) => set({ qgisLayers: layers, qgisLayersLoaded: true }),
+      addQGISLayer: (layer) => set((state) => ({ qgisLayers: [...state.qgisLayers, layer], qgisLayersLoaded: true })),
       removeQGISLayer: (id) => set((state) => ({ 
         qgisLayers: state.qgisLayers.filter(l => l.id !== id),
         qgisGeoJSONCache: Object.fromEntries(Object.entries(state.qgisGeoJSONCache).filter(([k]) => k !== id))
@@ -863,11 +866,13 @@ export const useAppStore = create<AppState>()(
       })),
 
       garminTracks: [],
-      setGarminTracks: (tracks) => set({ garminTracks: tracks }),
+      garminTracksLoaded: false,
+      setGarminTracks: (tracks) => set({ garminTracks: tracks, garminTracksLoaded: true }),
       addGarminTrack: async (track) => {
         await saveGarminTrack(track);
         set((state) => ({
           garminTracks: [track, ...state.garminTracks.filter((t) => t.id !== track.id)],
+          garminTracksLoaded: true,
         }));
       },
       removeGarminTrack: async (id) => {
@@ -876,9 +881,10 @@ export const useAppStore = create<AppState>()(
           garminTracks: state.garminTracks.filter((t) => t.id !== id),
         }));
       },
-      loadGarminTracksAction: async () => {
+      loadGarminTracksAction: async (force = false) => {
+        if (!force && get().garminTracksLoaded) return;
         const tracks = await loadGarminTracks();
-        set({ garminTracks: tracks });
+        set({ garminTracks: tracks, garminTracksLoaded: true });
       },
 
       lastSaved: new Date().toISOString(),
@@ -1819,11 +1825,14 @@ export const useAppStore = create<AppState>()(
           // purgeZeroCoordinates disabled on init — zero coords are now filtered at ingestion time
           // get().purgeZeroCoordinates().catch(err => console.warn('[AppStore] Zero purge error:', err));
           
-          const [fsTransmittersRaw, fsBirdsRaw, fsAlerts, fsUsers, fsLastIngest] = await Promise.all([
+          const currentUser = get().currentUser;
+          const [fsTransmittersRaw, fsBirdsRaw, fsAlerts, fsCurrentUserDoc, fsLastIngest] = await Promise.all([
             fetchAllTransmittersFromFirestore(),
             fetchAllBirdsFromFirestore(),
             loadRecentAlerts<Alert>(),
-            loadCollection<User>('users'),
+            currentUser
+              ? trackedGetDoc('user profile (users)', doc(db, 'users', currentUser.uid)).catch(() => null)
+              : Promise.resolve(null),
             loadLastIngestTime()
           ]);
 
@@ -1876,11 +1885,11 @@ export const useAppStore = create<AppState>()(
           const mergedTransmitters = fsTransmitters;
           const mergedBirds = fsBirds;
           const mergedAlerts = fsAlerts;
-          const mergedUsers = fsUsers;
+          const existingUsers = get().users || [];
+          const mergedUsers: User[] = [...existingUsers];
           const recentPositions = fsPositions as Position[];
 
-          // Try to load user profile for RBAC
-          const currentUser = get().currentUser;
+          // Load only the current user's profile doc at boot (UserManagement loads full list on demand)
           let role: Role = 'Viewer';
           let permissions: string[] = ['View Data'];
           let iosPttVisibility = 'all';
@@ -1889,17 +1898,22 @@ export const useAppStore = create<AppState>()(
           let userProfile: User | undefined;
           
           if (currentUser) {
-            userProfile = mergedUsers.find(u => u.id === currentUser.uid || u.email === currentUser.email);
+            userProfile = fsCurrentUserDoc && fsCurrentUserDoc.exists()
+              ? ({ id: fsCurrentUserDoc.id, ...fsCurrentUserDoc.data() } as User)
+              : mergedUsers.find(u => u.id === currentUser.uid || u.email === currentUser.email);
             if (userProfile) {
+              const idx = mergedUsers.findIndex(u => u.id === userProfile!.id);
+              if (idx >= 0) mergedUsers[idx] = userProfile;
+              else mergedUsers.push(userProfile);
               role = userProfile.role || 'Viewer';
               permissions = userProfile.permissions || ['View Data'];
               iosPttVisibility = userProfile.iosPttVisibility || 'all';
               iosVisiblePtts = userProfile.iosVisiblePtts || [];
               appAccess = userProfile.appAccess || ['web', 'ios'];
             } else {
-              // check if it's the first user or the super admin
-              const isFirstUser = mergedUsers.length === 0 || currentUser.email === 'achlih21@gmail.com';
-              if (isFirstUser) {
+              // check if it's the super admin
+              const isSuperAdmin = currentUser.email === 'achlih21@gmail.com';
+              if (isSuperAdmin) {
                 role = 'Manager';
                 permissions = ['View Data', 'Live Tracking', 'Generate Reports', 'Manage Alerts', 'Manage Transmitters', 'Upload Data', 'API Integration', 'Manage Database', 'Manage Users', 'User Management', 'System Settings'];
               }
@@ -1961,10 +1975,13 @@ export const useAppStore = create<AppState>()(
           // Cleanup old resolved alerts (older than 7 days) from in-memory state
           get().cleanupOldAlerts();
 
-          // One-time background Firestore cleanup: delete archived resolved alerts >7 days old
-          // This cleans up the ~800+ old alerts that loadRecentAlerts no longer loads
+          // Throttled background Firestore cleanup: at most once per 24h per browser, capped at 200 docs
           fireAndForget(async () => {
             try {
+              const lastCleanup = Number(typeof localStorage !== 'undefined' ? localStorage.getItem('hbtrack_alerts_cleanup_at') || '0' : '0');
+              if (Date.now() - lastCleanup < 24 * 60 * 60 * 1000) return;
+              if (typeof localStorage !== 'undefined') localStorage.setItem('hbtrack_alerts_cleanup_at', String(Date.now()));
+
               const sevenDaysAgo = new Date();
               sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
               const cutoffISO = sevenDaysAgo.toISOString();
@@ -1972,11 +1989,11 @@ export const useAppStore = create<AppState>()(
               const oldResolvedQuery = query(
                 collection(db, 'alerts'),
                 where('status', '==', 'resolved'),
-                where('timestamp', '<', cutoffISO)
+                where('timestamp', '<', cutoffISO),
+                limit(200)
               );
-              const oldSnap = await trackedGetDocs('alerts (cleanup old)', oldResolvedQuery);
-              if (oldSnap.size > 0) {
-
+              const oldSnap = await trackedGetDocs('alerts (cleanup old)', oldResolvedQuery).catch(() => null);
+              if (oldSnap && oldSnap.size > 0) {
                 console.log(`[AppStore] Deleting ${oldSnap.size} old archived alerts from Firestore...`);
                 const batch = writeBatch(db);
                 let ops = 0;
@@ -2000,12 +2017,26 @@ export const useAppStore = create<AppState>()(
 
           console.log(`[AppStore] Firestore init complete: ${mergedTransmitters.length} transmitters, ${mergedBirds.length} birds, ${recentPositions.length} positions, role: ${role}`);
 
-          // Background reconciliation (2 bounded queries): detect & heal any transmitters whose
-          // summary doc (`last_fix`/`live.lastFix`) drifted behind newer fixes in `argos_positions`/`positions`
+          // Background reconciliation ONLY if any transmitter appears missing coords / drifted OR >30 min since last check
           fireAndForget(async () => {
             try {
+              const currentTxs = get().transmitters;
+              const hasLocalDrift = currentTxs.some((tx) => {
+                const lat = Number(tx.lat ?? (tx as any).latitude ?? tx.live?.lastFix?.lat);
+                const lon = Number(tx.lon ?? (tx as any).longitude ?? tx.live?.lastFix?.lon);
+                if (!isValidCoordinate(lat, lon)) return true;
+                const liveFixDate = typeof tx.live?.lastFix === 'object' ? (tx.live.lastFix as any)?.date : undefined;
+                const lastFixMs = safeParseDate(tx.last_fix || (tx as any).lastFixAt);
+                const liveFixMs = safeParseDate(liveFixDate);
+                return isNaN(lastFixMs) || isNaN(liveFixMs) || Math.abs(lastFixMs - liveFixMs) > 60_000;
+              });
+              const lastReconcile = Number(typeof localStorage !== 'undefined' ? localStorage.getItem('hbtrack_reconcile_at') || '0' : '0');
+              const reconcileStale = Date.now() - lastReconcile > 30 * 60 * 1000;
+              if (!hasLocalDrift && !reconcileStale) return;
+              if (typeof localStorage !== 'undefined') localStorage.setItem('hbtrack_reconcile_at', String(Date.now()));
+
               const { transmitters: reconciledTxs, repairedCount, latestPositionsMap } =
-                await reconcileTransmittersWithLatestFixes(get().transmitters, { checkAllPerTransmitter: false });
+                await reconcileTransmittersWithLatestFixes(currentTxs, { checkAllPerTransmitter: false, sweepLimit: 150 });
               if (repairedCount > 0 || latestPositionsMap.size > 0) {
                 const currentState = get();
                 const currentPositions = currentState.positions;
@@ -2142,7 +2173,7 @@ export const useAppStore = create<AppState>()(
         }
       },
 
-      refreshMonitoringData: async (onProgress) => {
+      refreshMonitoringData: async (onProgress, options = {}) => {
         try {
           onProgress?.('Refreshing transmitters and monitoring summary...');
           // Fast, bounded refresh: load only transmitter & bird registry summaries (1 doc each, ~100 docs total)
@@ -2167,12 +2198,16 @@ export const useAppStore = create<AppState>()(
             }
           });
 
-          // Reconcile all transmitters against authoritative latest fixes in argos_positions + positions
-          const {
-            transmitters: reconciledTransmitters,
-            latestPositionsMap,
-          } = await reconcileTransmittersWithLatestFixes(dedupTransmitters, { checkAllPerTransmitter: true });
-          const reconciledPositionsPool = Array.from(latestPositionsMap.values());
+          let reconciledTransmitters = dedupTransmitters;
+          let reconciledPositionsPool: Position[] = [];
+          if (!options.skipReconcile) {
+            const rec = await reconcileTransmittersWithLatestFixes(dedupTransmitters, {
+              checkAllPerTransmitter: options.checkAllPerTransmitter ?? false,
+              sweepLimit: 150,
+            });
+            reconciledTransmitters = rec.transmitters;
+            reconciledPositionsPool = Array.from(rec.latestPositionsMap.values());
+          }
 
           // Derive live positions using canonical max(timestamp) across all fields + reconciled positions
           const derivedPositions: Position[] = reconciledTransmitters
@@ -2207,9 +2242,10 @@ export const useAppStore = create<AppState>()(
 
       // ─── Real-Time Position, Ingestion, Transmitter & Bird Listeners ─────────────
       subscribeToLivePositions: () => {
-        // Real-time listener for last data update / ingestion timestamp
+        // Real-time listener for last data update / ingestion timestamp (throttled; transmitters listener already streams updates)
         let isAutoRefreshing = false;
         let initialIngestSeen = false;
+        let lastAutoRefreshAt = 0;
         const unsubIngest = subscribeToLastIngestTime((ts) => {
           if (ts) {
             set({ lastIngestTime: ts });
@@ -2217,9 +2253,10 @@ export const useAppStore = create<AppState>()(
               initialIngestSeen = true;
               return; // Prevent duplicate heavy re-sync on initial boot snapshot
             }
-            if (!isAutoRefreshing) {
+            if (!isAutoRefreshing && Date.now() - lastAutoRefreshAt > 120_000) {
               isAutoRefreshing = true;
-              get().refreshMonitoringData().finally(() => {
+              lastAutoRefreshAt = Date.now();
+              get().refreshMonitoringData(undefined, { skipReconcile: true }).finally(() => {
                 isAutoRefreshing = false;
               });
             }
@@ -2253,32 +2290,7 @@ export const useAppStore = create<AppState>()(
           set({ transmitters: filteredTransmitters, positions: syncPositions, lastSaved: new Date().toISOString() });
         });
 
-        // Real-time listener for birds collection updates (ring IDs, names, status)
-        const unsubBirds = subscribeToCollection<Bird>('birds', (rawBirds) => {
-          if (!rawBirds || rawBirds.length === 0) return;
-          const { deduplicated } = deduplicateBirds(rawBirds);
-          const currentTransmitters = [...get().transmitters];
-          let txChanged = false;
-
-          currentTransmitters.forEach(t => {
-            const matched = findBirdForTransmitter(deduplicated, t);
-            if (matched && (t.bird_id !== matched.id || t.assigned_bird_ring !== matched.ring_id)) {
-              t.bird_id = matched.id;
-              if (!t.assigned_bird_ring) {
-                t.assigned_bird_ring = matched.ring_id;
-              }
-              txChanged = true;
-            }
-          });
-
-          set({
-            birds: deduplicated,
-            ...(txChanged ? { transmitters: currentTransmitters } : {}),
-            lastSaved: new Date().toISOString()
-          });
-        });
-
-        // Listen only for new positions generated within the last 24 hours to avoid huge reads
+        // Listen only for up to 100 latest positions generated within the last 24 hours to avoid huge reads
         const unsubPositions = subscribeToRecentPositions(1, (firestorePositions) => {
           // Merge incoming new positions into the store (retaining recent ones, pruning stale ones)
           set((state) => {
@@ -2332,20 +2344,12 @@ export const useAppStore = create<AppState>()(
 
             return changed ? { positions: boundedPositions } : {};
           });
-        });
-
-        const unsubGarmin = subscribeToCollection<GarminTrack>('garmin_tracks', async (tracks) => {
-          const hydrated = await Promise.all(tracks.map(hydrateGarminTrackChunks));
-          const sorted = [...hydrated].sort((a, b) => (b.uploadedAt || '').localeCompare(a.uploadedAt || ''));
-          set({ garminTracks: sorted });
-        });
+        }, 100);
 
         return () => {
           unsubIngest();
           unsubTransmitters();
-          unsubBirds();
           unsubPositions();
-          unsubGarmin();
         };
       },
 

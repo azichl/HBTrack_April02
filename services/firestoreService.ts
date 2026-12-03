@@ -189,13 +189,14 @@ export const loadRecentAlerts = async <T>(): Promise<T[]> => {
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
     const cutoffISO = sevenDaysAgo.toISOString();
 
-    // Query 1: All active (unresolved) alerts
+    // Query 1: All active (unresolved) alerts (bounded)
     const activeQuery = query(
       collection(db, 'alerts'),
-      where('status', '!=', 'resolved')
+      where('status', '!=', 'resolved'),
+      limit(300)
     );
 
-    // Query 2: Recently resolved alerts (last 7 days only)
+    // Query 2: Recently resolved alerts (last 7 days only), with bounded fallback if composite index isn't deployed
     const recentResolvedQuery = query(
       collection(db, 'alerts'),
       where('status', '==', 'resolved'),
@@ -205,34 +206,40 @@ export const loadRecentAlerts = async <T>(): Promise<T[]> => {
     );
 
     const [activeSnap, recentSnap] = await Promise.all([
-      trackedGetDocs('alerts (active)', activeQuery),
-      trackedGetDocs('alerts (recent resolved)', recentResolvedQuery)
+      trackedGetDocs('alerts (active)', activeQuery).catch(() => null),
+      trackedGetDocs('alerts (recent resolved)', recentResolvedQuery).catch(async () => {
+        console.warn('[Firestore] Indexed recent resolved alerts query unavailable; using bounded fallback (limit 200).');
+        return trackedGetDocs(
+          'alerts (recent bounded fallback)',
+          query(collection(db, 'alerts'), orderBy('timestamp', 'desc'), limit(200))
+        ).catch(() => null);
+      })
     ]);
 
     const data: T[] = [];
     const seenIds = new Set<string>();
 
-    activeSnap.forEach((doc) => {
+    activeSnap?.forEach((doc) => {
       if (!seenIds.has(doc.id)) {
         seenIds.add(doc.id);
         data.push({ id: doc.id, ...doc.data() } as unknown as T);
       }
     });
 
-    recentSnap.forEach((doc) => {
+    recentSnap?.forEach((doc) => {
+      const d = doc.data() as any;
+      if (d.status === 'resolved' && d.timestamp && d.timestamp < cutoffISO) return;
       if (!seenIds.has(doc.id)) {
         seenIds.add(doc.id);
-        data.push({ id: doc.id, ...doc.data() } as unknown as T);
+        data.push({ id: doc.id, ...d } as unknown as T);
       }
     });
 
-    console.log(`[Firestore] Loaded ${data.length} recent alerts (${activeSnap.size} active + ${recentSnap.size} recent resolved)`);
+    console.log(`[Firestore] Loaded ${data.length} recent alerts (${activeSnap?.size ?? 0} active + ${recentSnap?.size ?? 0} recent)`);
     return data;
   } catch (error) {
     console.error(`[Firestore] Error loading recent alerts:`, error);
-    // Fallback: load all alerts if the optimized query fails (e.g., missing index)
-    console.warn('[Firestore] Falling back to loading all alerts...');
-    return loadCollection<T>('alerts');
+    return [];
   }
 };
 
@@ -265,17 +272,6 @@ export const loadLatestPositionsPerTransmitter = async (transmitterIds: (string 
   try {
     if (!transmitterIds || transmitterIds.length === 0) return [];
 
-    // Fast-path: Check if either positions or argos_positions have documents
-    const [checkPos, checkArgos] = await Promise.all([
-      trackedGetDocs('check positions (limit 1)', query(collection(db, 'positions'), limit(1))),
-      trackedGetDocs('check argos_positions (limit 1)', query(collection(db, 'argos_positions'), limit(1)))
-    ]);
-
-    if (checkPos.empty && checkArgos.empty) {
-      console.log('[Firestore] positions & argos_positions are empty, skipping queries');
-      return [];
-    }
-
     const promises: Promise<any>[] = [];
     
     transmitterIds.forEach(rawId => {
@@ -288,7 +284,7 @@ export const loadLatestPositionsPerTransmitter = async (transmitterIds: (string 
           collection(db, colName),
           where(fieldName, '==', val),
           orderBy('timestamp', 'desc'),
-          limit(15)
+          limit(3)
         )).then(snap => snap.docs.map(d => ({ docId: d.id, colName, ...d.data() })))
         .catch(() => []);
       };
@@ -432,14 +428,16 @@ export const loadRecentPositions = async (days: number = 7) => {
   }
 };
 
-export const subscribeToRecentPositions = (days: number, callback: (data: any[]) => void) => {
+export const subscribeToRecentPositions = (days: number, callback: (data: any[]) => void, maxDocs: number = 150) => {
   const cutoffDate = new Date();
   cutoffDate.setDate(cutoffDate.getDate() - days);
   const cutoffISO = cutoffDate.toISOString();
 
   const q = query(
     collection(db, 'positions'),
-    where('timestamp', '>=', cutoffISO)
+    where('timestamp', '>=', cutoffISO),
+    orderBy('timestamp', 'desc'),
+    limit(maxDocs)
   );
 
   const unsubscribe = trackedOnSnapshot('positions (listen recent 7d)', q, (querySnapshot) => {
@@ -1321,14 +1319,17 @@ export const syncTransmittersFromArgosData = async (): Promise<{
  */
 export const reconcileTransmittersWithLatestFixes = async (
   transmitters: Transmitter[],
-  options: { checkAllPerTransmitter?: boolean } = {}
+  options: { checkAllPerTransmitter?: boolean; sweepLimit?: number } = {}
 ): Promise<{
   transmitters: Transmitter[];
   repairedCount: number;
   latestPositionsMap: Map<string, Position>;
 }> => {
-  const { checkAllPerTransmitter = false } = options;
+  const { checkAllPerTransmitter = false, sweepLimit = 200 } = options;
   const latestMap = new Map<string, Position>();
+  if (!transmitters || transmitters.length === 0) {
+    return { transmitters: [], repairedCount: 0, latestPositionsMap: latestMap };
+  }
 
   const extractNormalizedFix = (d: any, docId: string): Position | null => {
     const pid = normalizePttId(String(d.platformId || d.pttId || d.transmitter_id || ''));
@@ -1403,10 +1404,10 @@ export const reconcileTransmittersWithLatestFixes = async (
     }
   };
 
-  // Phase 1: Bounded fleet-wide sweep of latest 600 argos_positions + 600 positions (2 queries total)
+  // Phase 1: Bounded fleet-wide sweep of latest fixes (2 queries total)
   const [recentArgos, recentPos] = await Promise.all([
-    getDocs(query(collection(db, 'argos_positions'), orderBy('timestamp', 'desc'), limit(600))).catch(() => null),
-    getDocs(query(collection(db, 'positions'), orderBy('timestamp', 'desc'), limit(600))).catch(() => null),
+    getDocs(query(collection(db, 'argos_positions'), orderBy('timestamp', 'desc'), limit(sweepLimit))).catch(() => null),
+    getDocs(query(collection(db, 'positions'), orderBy('timestamp', 'desc'), limit(sweepLimit))).catch(() => null),
   ]);
 
   recentArgos?.forEach((d) => considerFix(extractNormalizedFix(d.data(), d.id)));
@@ -1765,15 +1766,19 @@ export const bulkUpdateRecords = async (collectionName: string, docIds: string[]
 // ─── Position-Specific Operations ─────────────────────────────────────────────
 
 interface CachedTransmitterHistory {
+  startMs: number;
+  endMs: number;
   cachedAt: number;
   docs: any[];
 }
-const transmitterHistoryCache = new Map<string, CachedTransmitterHistory>();
+const transmitterHistoryCache = new Map<string, CachedTransmitterHistory[]>();
+const inFlightHistoryQueries = new Map<string, Promise<any[]>>();
 const HISTORY_CACHE_TTL = 30 * 60 * 1000; // 30 minutes cache
+const HISTORY_END_GRACE_MS = 5 * 60 * 1000; // Treat "now" within 5 min as covered by recent cache
 
 export const clearTransmitterHistoryCache = (platformId?: string) => {
   if (platformId) {
-    transmitterHistoryCache.delete(String(platformId));
+    transmitterHistoryCache.delete(normalizePttId(String(platformId)));
   } else {
     transmitterHistoryCache.clear();
   }
@@ -1792,25 +1797,47 @@ export const getHistoricalPositions = async (transmitterIds: string[], startDate
   const startBufferIso = new Date(startMs - 24 * 3600 * 1000).toISOString();
   const endBufferIso = new Date(endMs + 24 * 3600 * 1000).toISOString();
 
-  try {
-    for (const pttId of transmitterIds) {
-      const pidStr = normalizePttId(pttId);
-      const idNum = Number(pttId);
-      const isNumValid = !isNaN(idNum);
+  const fetchPttHistory = async (pttId: string): Promise<any[]> => {
+    const pidStr = normalizePttId(pttId);
+    const idNum = Number(pttId);
+    const isNumValid = !isNaN(idNum);
+    const nowMs = Date.now();
 
-      // 1. Check in-memory cache first to eliminate repeat Firestore reads entirely
-      const cacheKey = `${pidStr}_${startMs}_${endMs}`;
-      const cached = transmitterHistoryCache.get(cacheKey);
-      if (cached && (Date.now() - cached.cachedAt < HISTORY_CACHE_TTL)) {
-        allResults.push(...cached.docs);
-        continue;
-      }
+    // 1. Check in-memory range-covering cache first (eliminates repeat Firestore reads & wider-window re-queries)
+    const entries = (transmitterHistoryCache.get(pidStr) || []).filter(
+      (e) => nowMs - e.cachedAt < HISTORY_CACHE_TTL
+    );
+    if (entries.length !== (transmitterHistoryCache.get(pidStr)?.length || 0)) {
+      if (entries.length > 0) transmitterHistoryCache.set(pidStr, entries);
+      else transmitterHistoryCache.delete(pidStr);
+    }
 
+    const covering = entries.find(
+      (e) => e.startMs <= startMs && e.endMs + HISTORY_END_GRACE_MS >= endMs
+    );
+    if (covering) {
+      return covering.docs.filter((r) => {
+        const ts = safeParseTimestamp(r.locationDate || r.timestamp);
+        return !isNaN(ts) && ts >= startMs && ts <= endMs;
+      });
+    }
+
+    // 2. Deduplicate concurrent in-flight requests for the same PTT & minute-bucketed window
+    const inflightKey = `${pidStr}_${Math.floor(startMs / 60000)}_${Math.floor(endMs / 60000)}`;
+    const existingFlight = inFlightHistoryQueries.get(inflightKey);
+    if (existingFlight) {
+      const docs = await existingFlight;
+      return docs.filter((r) => {
+        const ts = safeParseTimestamp(r.locationDate || r.timestamp);
+        return !isNaN(ts) && ts >= startMs && ts <= endMs;
+      });
+    }
+
+    const task = (async () => {
       const rawFixesForPtt: RawFix[] = [];
       const canonicalCoordToLocMs = new Map<string, number>();
 
       // Bounded queries using composite index (platformId/transmitter_id + timestamp)
-      // Drastically reduces Firestore reads from unbounded scans (thousands) to exact date range (tens)
       const fetchBoundedDocs = async (col: string, field: string, val: string | number) => {
         try {
           return await getDocs(query(
@@ -1821,28 +1848,10 @@ export const getHistoricalPositions = async (transmitterIds: string[], startDate
             orderBy('timestamp', 'asc')
           ));
         } catch (queryErr) {
-          console.warn(`[Firestore] Bounded query failed for ${col}.${field}=${val}, falling back to unindexed query:`, queryErr);
-          // Fallback if index is unavailable
-          return await getDocs(query(collection(db, col), where(field, '==', val))).catch(() => null);
+          console.warn(`[Firestore] Bounded query failed for ${col}.${field}=${val}, falling back to bounded unindexed query:`, queryErr);
+          return await getDocs(query(collection(db, col), where(field, '==', val), limit(5000))).catch(() => null);
         }
       };
-
-      const argosPromises: Promise<any>[] = [
-        fetchBoundedDocs('argos_positions', 'platformId', pidStr)
-      ];
-      const posPromises: Promise<any>[] = [
-        fetchBoundedDocs('positions', 'transmitter_id', pidStr)
-      ];
-
-      if (isNumValid && idNum !== Number(pidStr)) {
-        argosPromises.push(fetchBoundedDocs('argos_positions', 'platformId', idNum));
-        posPromises.push(fetchBoundedDocs('positions', 'transmitter_id', idNum));
-      }
-
-      const [argosSnaps, posSnaps] = await Promise.all([
-        Promise.all(argosPromises),
-        Promise.all(posPromises)
-      ]);
 
       const extractFix = (ds: any, sourceCol: 'argos_positions' | 'positions'): RawFix | null => {
         const d = ds.data();
@@ -1913,7 +1922,15 @@ export const getHistoricalPositions = async (transmitterIds: string[], startDate
         };
       };
 
-      // Pass 1: Authoritative argos_positions
+      // Pass 1: Query authoritative argos_positions FIRST (cuts reads by ~50% by skipping legacy positions unless empty)
+      const argosPromises: Promise<any>[] = [
+        fetchBoundedDocs('argos_positions', 'platformId', pidStr)
+      ];
+      if (isNumValid && idNum !== Number(pidStr)) {
+        argosPromises.push(fetchBoundedDocs('argos_positions', 'platformId', idNum));
+      }
+      const argosSnaps = await Promise.all(argosPromises);
+
       argosSnaps.forEach(snap => {
         if (!snap) return;
         snap.forEach((ds: any) => {
@@ -1922,8 +1939,15 @@ export const getHistoricalPositions = async (transmitterIds: string[], startDate
         });
       });
 
-      // Pass 2: Legacy positions ONLY IF argos_positions has NO data for this PTT
+      // Pass 2: Query legacy positions ONLY IF argos_positions returned no fixes for this PTT
       if (rawFixesForPtt.length === 0) {
+        const posPromises: Promise<any>[] = [
+          fetchBoundedDocs('positions', 'transmitter_id', pidStr)
+        ];
+        if (isNumValid && idNum !== Number(pidStr)) {
+          posPromises.push(fetchBoundedDocs('positions', 'transmitter_id', idNum));
+        }
+        const posSnaps = await Promise.all(posPromises);
         posSnaps.forEach(snap => {
           if (!snap) return;
           snap.forEach((ds: any) => {
@@ -1991,16 +2015,30 @@ export const getHistoricalPositions = async (transmitterIds: string[], startDate
         return !isNaN(ts) && ts >= startMs && ts <= endMs;
       });
 
-      // Bound cache size to prevent memory leaks (max 25 historical queries cached)
-      if (transmitterHistoryCache.size >= 25) {
+      // Bound cache size per PTT and globally to prevent memory bloat
+      if (transmitterHistoryCache.size >= 40 && !transmitterHistoryCache.has(pidStr)) {
         const oldestKey = transmitterHistoryCache.keys().next().value;
         if (oldestKey) transmitterHistoryCache.delete(oldestKey);
       }
-      transmitterHistoryCache.set(cacheKey, { cachedAt: Date.now(), docs: dateFiltered });
+      const nextEntries = [
+        ...entries.slice(-3),
+        { startMs, endMs, cachedAt: Date.now(), docs: dateFiltered },
+      ];
+      transmitterHistoryCache.set(pidStr, nextEntries);
+      return dateFiltered;
+    })();
 
-      allResults.push(...dateFiltered);
+    inFlightHistoryQueries.set(inflightKey, task);
+    try {
+      return await task;
+    } finally {
+      inFlightHistoryQueries.delete(inflightKey);
     }
+  };
 
+  try {
+    const perPttDocs = await Promise.all(transmitterIds.map((pid) => fetchPttHistory(pid)));
+    perPttDocs.forEach((docs) => allResults.push(...docs));
     allResults.sort((a, b) => safeParseTimestamp(a.locationDate || a.timestamp) - safeParseTimestamp(b.locationDate || b.timestamp));
     return allResults;
   } catch (error) {

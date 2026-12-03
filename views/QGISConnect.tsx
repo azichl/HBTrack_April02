@@ -26,6 +26,7 @@ export const QGISConnect = ({ onBack, initialTab }: { onBack?: () => void; initi
     transmitters, 
     birds, 
     qgisLayers = [], 
+    qgisLayersLoaded,
     addQGISLayer, 
     removeQGISLayer, 
     updateQGISLayerVisibility, 
@@ -39,14 +40,15 @@ export const QGISConnect = ({ onBack, initialTab }: { onBack?: () => void; initi
   } = useAppStore();
 
   useEffect(() => {
+    if (qgisLayersLoaded) return;
     fetchAllLayers()
       .then(layers => {
-        if (layers && layers.length > 0 && setQGISLayers) {
-          setQGISLayers(layers);
+        if (setQGISLayers) {
+          setQGISLayers(layers || []);
         }
       })
       .catch(err => console.warn('Could not load QGIS layers from Firestore:', err));
-  }, [setQGISLayers]);
+  }, [qgisLayersLoaded, setQGISLayers]);
 
   const [activeTab, setActiveTabState] = useState<string>(
     (initialTab as any) || qgisConnectActiveTab || 'map-production'

@@ -773,6 +773,7 @@ exports.classifyAndPromote = onDocumentCreated({
   const snapshot = event.data;
   if (!snapshot) return;
   const rawData = snapshot.data();
+  if (rawData.promotedInline) return;
   console.log(`[classifyAndPromote] Triggered for rawId ${event.params.rawId}, PTT ${rawData.pttId}`);
   try {
     await clsPipeline.classifyAndPromoteBatch(db, [rawData], (msg) => console.log(msg));

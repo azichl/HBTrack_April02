@@ -1406,6 +1406,7 @@ const LiveTrackingInner = () => {
       setActiveBaseLayer,
       setWeatherLayerOpacity,
       qgisLayers,
+      qgisLayersLoaded,
       setQGISLayers,
       qgisGeoJSONCache,
       cacheQGISGeoJSON,
@@ -1429,16 +1430,17 @@ const LiveTrackingInner = () => {
     mark('live_map:first_paint');
   }, []);
 
-  // Load QGIS layers metadata from Firestore on mount
+  // Load QGIS layers metadata from Firestore once per session
   useEffect(() => {
+    if (qgisLayersLoaded) return;
     fetchAllLayers()
       .then(layers => {
-        if (layers && layers.length > 0 && setQGISLayers) {
-          setQGISLayers(layers);
+        if (setQGISLayers) {
+          setQGISLayers(layers || []);
         }
       })
       .catch(e => console.warn('Failed to fetch QGIS layers on LiveTracking mount:', e));
-  }, [setQGISLayers]);
+  }, [qgisLayersLoaded, setQGISLayers]);
 
   // QGIS Layer GeoJSON loader
   useEffect(() => {

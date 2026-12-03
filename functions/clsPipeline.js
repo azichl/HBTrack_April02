@@ -321,6 +321,9 @@ function computeDedupKey(pttId, msgDate, rawPayload) {
  */
 async function classifyAndPromoteBatch(db, rawRecords, onProgress) {
   const log = onProgress || console.log;
+  if (!Array.isArray(rawRecords) || rawRecords.length === 0) {
+    return { classifiedCount: 0, transmittersCreated: 0, transmittersUpdated: 0 };
+  }
   log(`[Pipeline] Processing ${rawRecords.length} telemetry records...`);
 
   const classifiedFixes = [];
@@ -452,12 +455,31 @@ async function classifyAndPromoteBatch(db, rawRecords, onProgress) {
     }
   }
 
-  // Load existing transmitters and birds before writing so speed outliers are rejected up front
-  const [txSnap, birdsSnap] = await Promise.all([
-    db.collection("transmitters").get(),
-    db.collection("birds").get(),
-  ]);
-  const txAnchors = buildTransmitterAnchors(txSnap);
+  if (classifiedFixes.length === 0) {
+    log("[Pipeline] No valid fixes in batch; skipping transmitter/bird reads.");
+    return { classifiedCount: 0, transmittersCreated: 0, transmittersUpdated: 0 };
+  }
+
+  // Load only the affected transmitters when batch is small (saves reading all 100+ transmitters on incremental updates)
+  const affectedPtts = Array.from(fixesByPtt.keys());
+  let txDocs = [];
+  if (affectedPtts.length > 0 && affectedPtts.length <= 25) {
+    const txRefs = affectedPtts.map((ptt) => db.collection("transmitters").doc(ptt));
+    const snaps = await db.getAll(...txRefs);
+    txDocs = snaps.filter((s) => s.exists);
+  } else {
+    const fullTxSnap = await db.collection("transmitters").get();
+    txDocs = fullTxSnap.docs;
+  }
+
+  const existingTransmitters = new Map();
+  txDocs.forEach((d) => existingTransmitters.set(d.id, { id: d.id, ...d.data() }));
+
+  // Only read birds collection if at least one affected PTT is missing a linked bird
+  const needsBirdLookup = affectedPtts.some((ptt) => !existingTransmitters.get(ptt)?.bird_id);
+  const birdsSnap = needsBirdLookup ? await db.collection("birds").get() : null;
+
+  const txAnchors = buildTransmitterAnchors({ forEach: (cb) => txDocs.forEach(cb) });
 
   const acceptedByPtt = new Map();
   for (const [pttId, fixes] of fixesByPtt.entries()) {
@@ -521,16 +543,15 @@ async function classifyAndPromoteBatch(db, rawRecords, onProgress) {
   // 2. Debounced per-PTT Promotion (MAX fixTime -> transmitters/{pttId})
   log(`[Pipeline] Promoting latest fixes for ${acceptedByPtt.size} active PTTs...`);
 
-  const existingTransmitters = new Map();
-  txSnap.forEach((d) => existingTransmitters.set(d.id, { id: d.id, ...d.data() }));
-
   const birdsByPtt = new Map();
   const birdsByRing = new Map();
-  birdsSnap.forEach((d) => {
-    const b = { id: d.id, ...d.data() };
-    if (b.assigned_transmitter_id) birdsByPtt.set(b.assigned_transmitter_id, b);
-    if (b.ring_id && b.ring_id !== "NA") birdsByRing.set(b.ring_id, b);
-  });
+  if (birdsSnap) {
+    birdsSnap.forEach((d) => {
+      const b = { id: d.id, ...d.data() };
+      if (b.assigned_transmitter_id) birdsByPtt.set(b.assigned_transmitter_id, b);
+      if (b.ring_id && b.ring_id !== "NA") birdsByRing.set(b.ring_id, b);
+    });
+  }
 
   let promoBatch = db.batch();
   let promoCount = 0;
@@ -714,13 +735,17 @@ async function verifyAndRepairPipeline(db, onProgress) {
     const tx = docSnap.data();
     const pttId = normalizePtt(tx.platform_id || docSnap.id);
 
-    // Fetch accepted fixes from BOTH argos_data and argos_positions for this PTT
-    const [fixesSnap, argosPosSnap] = await Promise.all([
-      db.collection("argos_data").where("pttId", "==", pttId).where("accepted", "==", true).get(),
-      db.collection("argos_positions").where("platformId", "==", pttId).get(),
+    // Fetch only the latest 10 fixes per PTT (bounded, avoids full-history collection scans)
+    const [argosPosSnap, posSnap] = await Promise.all([
+      db.collection("argos_positions").where("platformId", "==", pttId).orderBy("timestamp", "desc").limit(10).get().catch(() => ({ empty: true, forEach: () => {} })),
+      db.collection("positions").where("transmitter_id", "==", pttId).orderBy("timestamp", "desc").limit(10).get().catch(() => ({ empty: true, forEach: () => {} })),
     ]);
 
-    if (fixesSnap.empty && argosPosSnap.empty) continue;
+    const fixesSnap = (argosPosSnap.empty && posSnap.empty)
+      ? await db.collection("argos_data").where("pttId", "==", pttId).orderBy("timestamp", "desc").limit(10).get().catch(() => ({ empty: true, forEach: () => {} }))
+      : { empty: true, forEach: () => {} };
+
+    if (fixesSnap.empty && argosPosSnap.empty && posSnap.empty) continue;
 
     let trueMaxFix = null;
     let maxTs = -Infinity;
@@ -746,6 +771,7 @@ async function verifyAndRepairPipeline(db, onProgress) {
 
     fixesSnap.forEach((fDoc) => considerFixDoc(fDoc.data()));
     argosPosSnap.forEach((fDoc) => considerFixDoc(fDoc.data()));
+    posSnap.forEach((fDoc) => considerFixDoc(fDoc.data()));
 
     if (!trueMaxFix) continue;
 
@@ -954,31 +980,54 @@ async function ingestClsCore(db, apiConfigOverride, onProgress) {
 
   log(`[IngestCls] Retrieved ${allItems.length} raw telemetry items from CLS.`);
 
-  // 5. Append-only into argos_raw with dedupKey
+  // 5. Deduplicate against existing argos_raw docs so already-ingested items aren't re-promoted
+  const dedupedItems = [];
+  const seenKeys = new Set();
+  for (const item of allItems) {
+    const pttId = normalizePtt(item.platformId || item.deviceRef || item.ptt);
+    if (!pttId) continue;
+    const dedupKey = computeDedupKey(pttId, item.msgDatetime || item.date, item.rawData);
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+    item.dedupKey = dedupKey;
+    item._pttId = pttId;
+    dedupedItems.push(item);
+  }
+
+  const existingRawKeys = new Set();
+  for (let i = 0; i < dedupedItems.length; i += 300) {
+    const chunk = dedupedItems.slice(i, i + 300);
+    const refs = chunk.map((it) => db.collection("argos_raw").doc(it.dedupKey));
+    const snaps = await db.getAll(...refs);
+    snaps.forEach((s) => {
+      if (s.exists) existingRawKeys.add(s.id);
+    });
+  }
+
   let newRawCount = 0;
   const newItemsToPromote = [];
   let batch = db.batch();
   let countInBatch = 0;
 
-  for (const item of allItems) {
-    const pttId = normalizePtt(item.platformId || item.deviceRef || item.ptt);
-    if (!pttId) continue;
-    const dedupKey = computeDedupKey(pttId, item.msgDatetime || item.date, item.rawData);
-    item.dedupKey = dedupKey;
+  for (const item of dedupedItems) {
+    if (existingRawKeys.has(item.dedupKey)) continue;
+    const pttId = item._pttId;
+    const { _pttId, ...cleanItem } = item;
 
-    const rawRef = db.collection("argos_raw").doc(dedupKey);
+    const rawRef = db.collection("argos_raw").doc(item.dedupKey);
     batch.set(
       rawRef,
       {
-        ...item,
+        ...cleanItem,
         pttId,
-        dedupKey,
+        dedupKey: item.dedupKey,
+        promotedInline: true,
         ingestedAt: new Date().toISOString(),
       },
       { merge: true }
     );
 
-    newItemsToPromote.push(item);
+    newItemsToPromote.push(cleanItem);
     newRawCount++;
     countInBatch++;
 
@@ -993,8 +1042,10 @@ async function ingestClsCore(db, apiConfigOverride, onProgress) {
     await batch.commit();
   }
 
-  // 6. Classify and Promote new records
-  const stats = await classifyAndPromoteBatch(db, newItemsToPromote, log);
+  // 6. Classify and Promote genuinely new records only
+  const stats = newItemsToPromote.length > 0
+    ? await classifyAndPromoteBatch(db, newItemsToPromote, log)
+    : { classifiedCount: 0, transmittersCreated: 0, transmittersUpdated: 0 };
 
   // 7. Update watermark & system_health
   await db.collection("sync_watermarks").doc("cls").set(
@@ -1339,8 +1390,39 @@ async function ingestPositionsCore(db, options = {}, onProgress) {
     rawFixesByPtt.get(ptt).push(fixObj);
   }
 
-  const txSnap = await db.collection("transmitters").get();
-  const txAnchors = buildTransmitterAnchors(txSnap);
+  if (rawFixesByPtt.size === 0) {
+    const durationMs = Date.now() - startTime;
+    log(`[IngestPositions] No fixes in window (${durationMs}ms); skipping transmitter reads & writes.`);
+    return {
+      ok: true,
+      timestamp: new Date().toISOString(),
+      operation: "positions",
+      windowStart: fromDatetime,
+      windowEnd: toDatetime,
+      locationTypeFilter,
+      rowsFetched: rawRows.length,
+      validFixes: 0,
+      skipped: mapResult.skipped.length,
+      newDocs: 0,
+      durationMs,
+      newestGpsPerPtt: {},
+      newestDopplerPerPtt: {},
+    };
+  }
+
+  // Load only the affected transmitter docs instead of full-scanning the transmitters collection
+  const pttKeys = Array.from(rawFixesByPtt.keys());
+  const txSnaps = [];
+  for (let i = 0; i < pttKeys.length; i += 300) {
+    const refs = pttKeys.slice(i, i + 300).map((ptt) => db.collection("transmitters").doc(ptt));
+    const snaps = await db.getAll(...refs);
+    snaps.forEach((s) => {
+      if (s.exists) txSnaps.push(s);
+    });
+  }
+  const existingTxByPtt = new Map();
+  txSnaps.forEach((s) => existingTxByPtt.set(s.id, s.data() || {}));
+  const txAnchors = buildTransmitterAnchors({ forEach: (cb) => txSnaps.forEach(cb) });
 
   const fixes = [];
   const newestGpsPerPtt = {};
@@ -1381,11 +1463,22 @@ async function ingestPositionsCore(db, options = {}, onProgress) {
     log(`[IngestPositions] Rejected ${outlierCount} implausible speed/distance outlier(s).`);
   }
 
+  // Only write new fixes that don't already exist in argos_positions (prevents redundant client listener fires)
+  const existingFixIds = new Set();
+  for (let i = 0; i < fixes.length; i += 300) {
+    const refs = fixes.slice(i, i + 300).map((fix) => db.collection("argos_positions").doc(fix.docId));
+    const snaps = await db.getAll(...refs);
+    snaps.forEach((s) => {
+      if (s.exists) existingFixIds.add(s.id);
+    });
+  }
+
   let newDocs = 0;
   let batch = db.batch();
   let countInBatch = 0;
 
   for (const fix of fixes) {
+    if (existingFixIds.has(fix.docId)) continue;
     const docRef = db.collection("argos_positions").doc(fix.docId);
     const posRef = db.collection("positions").doc(fix.docId);
     const argosDataRef = db.collection("argos_data").doc(fix.docId);
@@ -1411,16 +1504,22 @@ async function ingestPositionsCore(db, options = {}, onProgress) {
 
   const allPtts = new Set([...Object.keys(newestGpsPerPtt), ...Object.keys(newestDopplerPerPtt)]);
   for (const ptt of allPtts) {
+    const existingTx = existingTxByPtt.get(ptt) || {};
+    const currFixMs = safeParseTimestamp(existingTx.lastFixAt || existingTx.last_fix);
+    const currLiveMs = safeParseTimestamp(existingTx.live?.lastFix?.date);
+    const currGpsMs = safeParseTimestamp(existingTx.live?.lastGps?.date || existingTx.last_gps);
+    const currDopMs = safeParseTimestamp(existingTx.live?.lastDoppler?.date || existingTx.last_doppler);
+
     const latestGps = newestGpsPerPtt[ptt];
     const latestDop = newestDopplerPerPtt[ptt];
     const maxEntry = (latestGps?.ms || 0) >= (latestDop?.ms || 0)
       ? (latestGps ? { ...latestGps, type: "GPS", errorRadiusM: 0 } : null)
       : (latestDop ? { ...latestDop, type: "DOPPLER" } : null);
 
-    // Update canonical doc `{ptt}` (and legacy `trans-${ptt}` only if it exists without `{ptt}`)
+    // Update canonical doc `{ptt}` only if a newer fix arrived or live.lastFix drifted
     const txRef = db.collection("transmitters").doc(ptt);
     const updateData = {};
-    if (maxEntry) {
+    if (maxEntry && (isNaN(currFixMs) || maxEntry.ms > currFixMs + 1000 || isNaN(currLiveMs) || maxEntry.ms > currLiveMs + 1000)) {
       updateData.last_fix = maxEntry.iso;
       updateData.lastFixAt = maxEntry.iso;
       updateData.lat = maxEntry.lat;
@@ -1438,11 +1537,11 @@ async function ingestPositionsCore(db, options = {}, onProgress) {
         errorRadiusM: maxEntry.errorRadiusM || 0,
       };
     }
-    if (latestGps) {
+    if (latestGps && (isNaN(currGpsMs) || latestGps.ms > currGpsMs + 1000)) {
       updateData.last_gps = latestGps.iso;
       updateData["live.lastGps"] = { date: latestGps.iso, lat: latestGps.lat, lon: latestGps.lon };
     }
-    if (latestDop) {
+    if (latestDop && (isNaN(currDopMs) || latestDop.ms > currDopMs + 1000)) {
       updateData.last_doppler = latestDop.iso;
       updateData["live.lastDoppler"] = {
         date: latestDop.iso,
