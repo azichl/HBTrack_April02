@@ -22,6 +22,7 @@ import {
   saveGarminTrack, loadGarminTracks, deleteGarminTrackFromFirestore, hydrateGarminTrackChunks
 } from '../services/firestoreService';
 import { buildDerivedLatestPosition, resolveLatestTransmitterFix } from '../src/utils/resolveLatestTransmitterFix';
+import { DEFAULT_WEATHER_LAYER_OPACITY, clampWeatherOpacity } from '../src/utils/weatherLayerOpacity';
 import type { GarminTrack } from '../utils/gpxParser';
 import { analyzePositionsForAlerts } from '../services/alertService';
 import { decodeBatteryVoltage, KNOWN_CLS_RAW_LOCATION_DATES } from '../services/argosService';
@@ -138,9 +139,11 @@ interface AppState {
   sharedMapCenter: [number, number];
   sharedMapZoom: number;
   activeBaseLayer: string;
+  weatherLayerOpacity: number;
   setSharedMapCenter: (center: [number, number]) => void;
   setSharedMapZoom: (zoom: number) => void;
   setActiveBaseLayer: (layer: string) => void;
+  setWeatherLayerOpacity: (opacity: number) => void;
 
   // Exported Map View for Custom Report (from Live Tracking → Custom Report)
   exportedMapView: {
@@ -828,9 +831,11 @@ export const useAppStore = create<AppState>()(
       sharedMapCenter: [36.0, 42.0],
       sharedMapZoom: 3,
       activeBaseLayer: 'google_roadmap',
+      weatherLayerOpacity: DEFAULT_WEATHER_LAYER_OPACITY,
       setSharedMapCenter: (center) => set({ sharedMapCenter: center }),
       setSharedMapZoom: (zoom) => set({ sharedMapZoom: zoom }),
       setActiveBaseLayer: (layer) => set({ activeBaseLayer: layer }),
+      setWeatherLayerOpacity: (opacity) => set({ weatherLayerOpacity: clampWeatherOpacity(opacity) }),
 
       exportedMapView: null,
       setExportedMapView: (view) => set({ exportedMapView: view }),
@@ -2396,7 +2401,8 @@ export const useAppStore = create<AppState>()(
         simpleMode: state.simpleMode,
         timeZone: state.timeZone,
         sidebarPinned: state.sidebarPinned,
-        apiConfig: state.apiConfig
+        apiConfig: state.apiConfig,
+        weatherLayerOpacity: state.weatherLayerOpacity
       })
     }
   )

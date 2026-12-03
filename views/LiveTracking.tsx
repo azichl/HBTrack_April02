@@ -20,6 +20,11 @@ import { orderLine } from '../src/features/track-order/orderLine';
 import { normalizeFixes, isChronological, diagnoseOrder, popupTimes, parseUtc, type TimedFix } from '../src/features/track-order/fixTime';
 import { normalizeHistoryFixes } from '../src/features/track-order/useHistoryFixes';
 import { buildDerivedLatestPosition } from '../src/utils/resolveLatestTransmitterFix';
+import {
+  DEFAULT_WEATHER_LAYER_OPACITY,
+  WEATHER_OPACITY_PRESETS,
+  computeWeatherTileLayerOpacities,
+} from '../src/utils/weatherLayerOpacity';
 import Draggable from 'react-draggable';
 import { mark } from '../src/diagnostics/bootProfiler';
 
@@ -1395,9 +1400,11 @@ const LiveTrackingInner = () => {
       sharedMapCenter,
       sharedMapZoom,
       activeBaseLayer,
+      weatherLayerOpacity,
       setSharedMapCenter,
       setSharedMapZoom,
       setActiveBaseLayer,
+      setWeatherLayerOpacity,
       qgisLayers,
       setQGISLayers,
       qgisGeoJSONCache,
@@ -2705,6 +2712,106 @@ const LiveTrackingInner = () => {
     { value: "pressure", label: "Pressure", layerId: "pressure_new" },
   ];
 
+  const weatherOpacities = useMemo(
+    () => computeWeatherTileLayerOpacities(weatherLayerOpacity),
+    [weatherLayerOpacity]
+  );
+
+  const renderWeatherOverlayBody = (closeOnLayerSelect: boolean) => (
+    <>
+      <div className="space-y-1">
+        {weatherLayers.map(layer => (
+          <button
+            key={layer.id}
+            onClick={() => {
+              setActiveWeatherLayer(layer.id);
+              if (closeOnLayerSelect) setWeatherOpen(false);
+            }}
+            className={`w-full text-left px-3 py-2 rounded-md text-sm flex items-center justify-between ${
+              activeWeatherLayer === layer.id
+                ? 'bg-brand-50 text-brand-700 font-medium'
+                : 'text-gray-600 hover:bg-gray-50'
+            }`}
+          >
+            {layer.name}
+            {activeWeatherLayer === layer.id && <CheckCircle2 size={14} className="text-brand-500" />}
+          </button>
+        ))}
+      </div>
+
+      {/* Weather Layer Opacity Settings (50% = baseline/current intensity) */}
+      <div
+        className="mt-3 pt-3 border-t border-gray-100"
+        onMouseDown={(e) => e.stopPropagation()}
+        onTouchStart={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between mb-2">
+          <span className="text-[11px] font-bold text-gray-500 uppercase tracking-wider flex items-center gap-1.5">
+            <SlidersHorizontal size={12} className="text-brand-500" />
+            Layer Opacity
+          </span>
+          <div className="flex items-center gap-1.5">
+            {weatherLayerOpacity !== DEFAULT_WEATHER_LAYER_OPACITY && (
+              <button
+                type="button"
+                onClick={() => setWeatherLayerOpacity(DEFAULT_WEATHER_LAYER_OPACITY)}
+                className="text-[10px] font-semibold text-gray-400 hover:text-brand-600 transition-colors"
+                title="Reset opacity to 50%"
+              >
+                Reset
+              </button>
+            )}
+            <span className="text-[11px] font-bold px-1.5 py-0.5 rounded bg-brand-50 text-brand-700 tabular-nums">
+              {weatherLayerOpacity}%
+            </span>
+          </div>
+        </div>
+
+        <input
+          type="range"
+          min={0}
+          max={100}
+          step={1}
+          value={weatherLayerOpacity}
+          onChange={(e) => setWeatherLayerOpacity(Number(e.target.value))}
+          aria-label="Weather layer opacity"
+          className="w-full h-1.5 bg-gray-200 rounded-lg appearance-none cursor-pointer accent-brand-500"
+        />
+
+        <div className="flex items-center justify-between text-[10px] text-gray-400 mt-1 px-0.5">
+          <span>Less</span>
+          <span className={weatherLayerOpacity === DEFAULT_WEATHER_LAYER_OPACITY ? 'text-brand-600 font-semibold' : ''}>
+            50% (Default)
+          </span>
+          <span>More</span>
+        </div>
+
+        <div className="grid grid-cols-5 gap-1 mt-2">
+          {WEATHER_OPACITY_PRESETS.map((preset) => (
+            <button
+              key={preset}
+              type="button"
+              onClick={() => setWeatherLayerOpacity(preset)}
+              className={`py-1 rounded text-[10px] font-semibold border transition-colors ${
+                weatherLayerOpacity === preset
+                  ? 'bg-brand-50 text-brand-700 border-brand-300'
+                  : 'bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100'
+              }`}
+            >
+              {preset}%
+            </button>
+          ))}
+        </div>
+
+        {activeWeatherLayer === 'none' && (
+          <p className="text-[10px] text-gray-400 italic mt-2">
+            Select a weather layer above to preview opacity.
+          </p>
+        )}
+      </div>
+    </>
+  );
+
   const renderTrackingMap = () => (
     <div className="relative w-full h-full" style={{ height: '100%', width: '100%', minHeight: '400px' }}>
         <MapContainer 
@@ -2748,15 +2855,42 @@ const LiveTrackingInner = () => {
             )}
 
             {activeWeatherLayer !== 'none' && (
-                <TileLayer
-                    key={activeWeatherLayer}
-                    url={`https://tile.openweathermap.org/map/${activeWeatherLayer}/{z}/{x}/{y}.png?appid=${WEATHER_API_KEY}`}
-                    attribution='&copy; OpenWeatherMap'
-                    zIndex={600}
-                    maxNativeZoom={18}
-                    maxZoom={19}
-                    className="filter contrast-150 saturate-[3] brightness-110"
-                />
+                <>
+                    <TileLayer
+                        key={`${activeWeatherLayer}-base`}
+                        url={`https://tile.openweathermap.org/map/${activeWeatherLayer}/{z}/{x}/{y}.png?appid=${WEATHER_API_KEY}`}
+                        attribution='&copy; OpenWeatherMap'
+                        zIndex={600}
+                        opacity={weatherOpacities.base}
+                        maxNativeZoom={18}
+                        maxZoom={19}
+                        className="filter contrast-150 saturate-[3] brightness-110"
+                    />
+                    {weatherOpacities.boost1 > 0 && (
+                        <TileLayer
+                            key={`${activeWeatherLayer}-boost-1`}
+                            url={`https://tile.openweathermap.org/map/${activeWeatherLayer}/{z}/{x}/{y}.png?appid=${WEATHER_API_KEY}`}
+                            attribution=""
+                            zIndex={601}
+                            opacity={weatherOpacities.boost1}
+                            maxNativeZoom={18}
+                            maxZoom={19}
+                            className="filter contrast-150 saturate-[3] brightness-110"
+                        />
+                    )}
+                    {weatherOpacities.boost2 > 0 && (
+                        <TileLayer
+                            key={`${activeWeatherLayer}-boost-2`}
+                            url={`https://tile.openweathermap.org/map/${activeWeatherLayer}/{z}/{x}/{y}.png?appid=${WEATHER_API_KEY}`}
+                            attribution=""
+                            zIndex={602}
+                            opacity={weatherOpacities.boost2}
+                            maxNativeZoom={18}
+                            maxZoom={19}
+                            className="filter contrast-150 saturate-[3] brightness-110"
+                        />
+                    )}
+                </>
             )}
 
             {/* GEE Satellite Layers */}
@@ -3627,22 +3761,7 @@ const LiveTrackingInner = () => {
                       <X size={16} />
                     </button>
                   </div>
-                  <div className="space-y-1">
-                    {weatherLayers.map(layer => (
-                      <button
-                        key={layer.id}
-                        onClick={() => { setActiveWeatherLayer(layer.id); setWeatherOpen(false); }}
-                        className={`w-full text-left px-3 py-2 rounded-md text-sm flex items-center justify-between ${
-                          activeWeatherLayer === layer.id 
-                            ? 'bg-brand-50 text-brand-700 font-medium' 
-                            : 'text-gray-600 hover:bg-gray-50'
-                        }`}
-                      >
-                        {layer.name}
-                        {activeWeatherLayer === layer.id && <CheckCircle2 size={14} className="text-brand-500" />}
-                      </button>
-                    ))}
-                  </div>
+                  {renderWeatherOverlayBody(true)}
                 </div>
               )}
 
@@ -3894,24 +4013,9 @@ const LiveTrackingInner = () => {
                 </button>
                  {weatherOpen && (
                     <DraggableComponent cancel="button, input, select, label">
-                    <div className="absolute top-0 left-14 bg-white p-4 rounded-xl shadow-xl w-56 border border-gray-100 animate-in fade-in slide-in-from-left-2 cursor-move" onClick={(e) => e.stopPropagation()} style={{ zIndex: 1000, pointerEvents: 'auto' }}>
+                    <div className="absolute top-0 left-14 bg-white p-4 rounded-xl shadow-xl w-64 border border-gray-100 animate-in fade-in slide-in-from-left-2 cursor-move" onClick={(e) => e.stopPropagation()} style={{ zIndex: 1000, pointerEvents: 'auto' }}>
                         <h4 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3 flex items-center gap-1"><GripHorizontal size={14} className="text-gray-300"/> Weather Layers</h4>
-                         <div className="space-y-1">
-                            {weatherLayers.map(layer => (
-                                <button
-                                    key={layer.id}
-                                    onClick={() => setActiveWeatherLayer(layer.id)}
-                                    className={`w-full text-left px-3 py-2 rounded-md text-sm flex items-center justify-between ${
-                                        activeWeatherLayer === layer.id 
-                                            ? 'bg-brand-50 text-brand-700 font-medium' 
-                                            : 'text-gray-600 hover:bg-gray-50'
-                                    }`}
-                                >
-                                    {layer.name}
-                                    {activeWeatherLayer === layer.id && <CheckCircle2 size={14} className="text-brand-500" />}
-                                </button>
-                            ))}
-                        </div>
+                        {renderWeatherOverlayBody(false)}
                      </div>
                     </DraggableComponent>
                  )}
