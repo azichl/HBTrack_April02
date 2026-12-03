@@ -8,6 +8,7 @@ import { formatDateTime, formatBattery, getYearMonthKey, getCurrentYearMonthKey,
 import { isVisibleInMonitoring } from '../utils/statusCalculator';
 import Draggable from 'react-draggable';
 import { saveDocument, deleteCoordinateRecord, resetTransmitterCoordinates, resetAllTransmitterCoordinates, deleteArgosPositions, clearTransmitterHistoryCache } from '../services/firestoreService';
+import { resolveLatestTransmitterFix } from '../src/utils/resolveLatestTransmitterFix';
 import { CustomSelect } from '../components/CustomSelect';
 const safeParseDate = (ts: any): number => {
     if (!ts) return NaN;
@@ -96,19 +97,15 @@ export const Monitoring = () => {
 
 
 
-  // 1. Prepare Flattened Data for Table
-  const latestPositions = useMemo(() => {
-    const map = new Map<string, Position>();
+  // 1. Prepare Flattened Data for Table (pre-indexed by normalized PTT ID)
+  const positionsByPid = useMemo(() => {
+    const map = new Map<string, Position[]>();
     positions.forEach(p => {
-      let currentPos = p;
-      const pid = String(p.transmitter_id || (p as any).platformId);
-      if (pid === '242086' && Number(p.lon) < 0) {
-        currentPos = { ...p, lon: Math.abs(Number(p.lon)) };
-      }
-      const current = map.get(pid);
-      if (!current || new Date(currentPos.timestamp).getTime() > new Date(current.timestamp).getTime()) {
-        map.set(pid, currentPos);
-      }
+      const pid = String(p.transmitter_id || (p as any).platformId || (p as any).platform_id || '').replace(/^trans-/, '').trim();
+      if (!pid) return;
+      const list = map.get(pid);
+      if (list) list.push(p);
+      else map.set(pid, [p]);
     });
     return map;
   }, [positions]);
@@ -118,7 +115,7 @@ export const Monitoring = () => {
   const hasCurrentMonthFixesMap = useMemo(() => {
     const map = new Map<string, boolean>();
     positions.forEach(p => {
-      const pid = String(p.transmitter_id || (p as any).platformId || (p as any).platform_id || '');
+      const pid = String(p.transmitter_id || (p as any).platformId || (p as any).platform_id || '').replace(/^trans-/, '').trim();
       if (!pid) return;
       if (getYearMonthKey(p.timestamp) === currentYearMonthKey) {
         map.set(pid, true);
@@ -132,43 +129,15 @@ export const Monitoring = () => {
       .filter(t => isVisibleInMonitoring(t, true))
       .map(t => {
         const bird = findBirdForTransmitter(birds, t);
-        const pid = String(t.platform_id || t.id);
-        const pos = latestPositions.get(pid);
+        const pid = String(t.platform_id || t.id).replace(/^trans-/, '').trim();
+        const pidPositions = positionsByPid.get(pid) || [];
 
-        // Fallback hierarchy for coordinates:
-        // 1. pos from latestPositions (derived from positions + argos_positions)
-        // 2. t.live?.lastFix
-        // 3. t.live?.lastGps
-        // 4. t.live?.lastDoppler
-        // 5. t.lat / t.latitude / t.last_latitude
-        const liveFix = t.live?.lastFix || t.live?.lastGps || t.live?.lastDoppler;
-        
-        const rawLat = pos?.lat ?? pos?.latitude ?? liveFix?.lat ?? t.lat ?? (t as any).latitude ?? (t as any).last_latitude;
-        const rawLon = pos?.lon ?? pos?.longitude ?? liveFix?.lon ?? t.lon ?? (t as any).longitude ?? (t as any).last_longitude;
-        
-        let displayLat = (rawLat !== null && rawLat !== undefined && rawLat !== '' && !isNaN(Number(rawLat))) ? Number(rawLat) : undefined;
-        let displayLon = (rawLon !== null && rawLon !== undefined && rawLon !== '' && !isNaN(Number(rawLon))) ? Number(rawLon) : undefined;
-
-        if (displayLat === 0 && displayLon === 0) {
-          displayLat = undefined;
-          displayLon = undefined;
-        }
-
-        if (pid === '242086' && displayLon !== undefined && displayLon < 0) {
-          displayLon = Math.abs(displayLon);
-        }
-
-        // Determine the true latest timestamp by comparing position store and transmitter metadata
-        const posTs = pos ? safeParseDate(pos.timestamp || pos.locationDate) : NaN;
-        const lastFixTs = safeParseDate(liveFix?.date || t.last_fix || (t as any).lastFixAt);
-
-        // Pick the maximum valid timestamp
-        const candidates = [posTs, lastFixTs].filter(ts => !isNaN(ts) && ts > 0);
-        const bestTs = candidates.length > 0 ? Math.max(...candidates) : NaN;
-        const bestTimestamp = !isNaN(bestTs) ? new Date(bestTs).toISOString() : (pos?.timestamp || liveFix?.date || t.last_fix);
-
-        const hasValidFix = !!pos || (displayLat !== undefined && displayLon !== undefined);
-        const displayTimestamp = hasValidFix ? bestTimestamp : undefined;
+        // Resolve canonical max(timestamp) fix across store positions, live.lastFix/lastGps/lastDoppler, and tx fields
+        const resolved = resolveLatestTransmitterFix(t, pidPositions);
+        const hasValidFix = resolved !== null;
+        const displayLat = resolved ? resolved.lat : undefined;
+        const displayLon = resolved ? resolved.lon : undefined;
+        const displayTimestamp = resolved ? resolved.timestamp : undefined;
 
         return {
           id: t.id,
@@ -179,13 +148,13 @@ export const Monitoring = () => {
           model: t.model,
           lat: displayLat,
           lon: displayLon,
-          battery_voltage: t.battery_voltage ?? pos?.battery_voltage,
-          speed: pos?.speed_kmh ?? (t as any).speed_kmh ?? (t as any).speed,
+          battery_voltage: t.battery_voltage ?? resolved?.battery_voltage,
+          speed: resolved?.speed_kmh ?? (t as any).speed_kmh ?? (t as any).speed,
           timestamp: displayTimestamp,
           hasPos: hasValidFix
         };
       });
-  }, [transmitters, birds, latestPositions, hasCurrentMonthFixesMap]);
+  }, [transmitters, birds, positionsByPid, hasCurrentMonthFixesMap]);
 
   // Client-side search filtering
   const filteredData = useMemo(() => {

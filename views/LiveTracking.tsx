@@ -19,6 +19,7 @@ import { SmoothCtrlZoom } from '../src/components/map/SmoothCtrlZoom';
 import { orderLine } from '../src/features/track-order/orderLine';
 import { normalizeFixes, isChronological, diagnoseOrder, popupTimes, parseUtc, type TimedFix } from '../src/features/track-order/fixTime';
 import { normalizeHistoryFixes } from '../src/features/track-order/useHistoryFixes';
+import { buildDerivedLatestPosition } from '../src/utils/resolveLatestTransmitterFix';
 import Draggable from 'react-draggable';
 import { mark } from '../src/diagnostics/bootProfiler';
 
@@ -1832,7 +1833,8 @@ const LiveTrackingInner = () => {
         }
     });
 
-    // Fallback: For transmitters with no position in memory cache
+    // Reconcile every relevant transmitter with canonical max(timestamp) across store & transmitter summary
+    // (fixes both missing-cache fallbacks AND stale cache rows older than t.last_fix / live.lastDoppler / live.lastGps)
     relevantTransmitters.forEach(t => {
       const pid = String(t.platform_id);
       const st = t.derived_status || t.status;
@@ -1840,59 +1842,22 @@ const LiveTrackingInner = () => {
       if (isStatic && !hasCurrentMonthFixesMap.get(pid)) return;
       if (selectedTransmitterIds.length > 0 && !selectedTransmitterIds.includes(pid)) return;
 
-      if (!latestMap.has(pid)) {
-        const liveMeta = t.live;
-        const targetLiveFix = (historyFixType === 'GPS' 
-          ? liveMeta?.lastGps 
-          : (historyFixType === 'Doppler' ? liveMeta?.lastDoppler : liveMeta?.lastFix)) || liveMeta?.lastFix;
+      const resolvedPos = buildDerivedLatestPosition(t);
+      if (!resolvedPos) return;
 
-        let rawLat = targetLiveFix ? targetLiveFix.lat : ((t as any).latitude !== undefined ? (t as any).latitude : (t as any).lat);
-        let rawLon = targetLiveFix ? targetLiveFix.lon : ((t as any).longitude !== undefined ? (t as any).longitude : (t as any).lon);
-        let rawTs = (targetLiveFix as any)?.date || t.last_fix;
-        let rawLocType = (targetLiveFix as any)?.type || (historyFixType === 'GPS' ? 'GPS' : (historyFixType === 'Doppler' ? 'DOPPLER' : 'GPS'));
-        let rawLc = (targetLiveFix as any)?.class || (rawLocType === 'GPS' ? 'GPS' : 'Z');
-        let rawErr = (targetLiveFix as any)?.errorRadiusM || 0;
+      const reqType: TypeFilter = historyFixType === 'GPS' ? 'GPS' : (historyFixType === 'Doppler' ? 'DOPPLER' : 'ALL');
+      if (showHistory && selectedTransmitterIds.length > 0 && reqType !== 'ALL' && resolvedPos.locationType !== reqType) {
+        return;
+      }
 
-        if (rawLat === undefined || rawLon === undefined || Number(rawLat) === 0 || Number(rawLon) === 0) {
-          const matchPos = positions.find(p => {
-            if (String(p.transmitter_id || (p as any).platformId || (p as any).platform_id) !== pid) return false;
-            if (isStatic && getYearMonthKey(p.timestamp) !== currentYearMonthKey) return false;
-            return true;
-          });
-          if (matchPos) {
-            rawLat = matchPos.lat;
-            rawLon = matchPos.lon;
-            rawTs = matchPos.timestamp || rawTs;
-            rawLocType = matchPos.locationType || rawLocType;
-            rawLc = matchPos.lc || rawLc;
-          }
-        }
+      const existing = latestMap.get(pid);
+      const resolvedTs = safeParseTimestamp(resolvedPos.timestamp);
+      const existingTs = existing ? safeParseTimestamp(existing.timestamp) : -Infinity;
 
-        const numLat = Number(rawLat || 0);
-        let numLon = Number(rawLon || 0);
-
-        if (pid === '242086' && numLon < 0) {
-          numLon = Math.abs(numLon);
-        }
-
-        if (!isValidCoordinate(numLat, numLon)) {
-            return;
-        }
-
+      if (!existing || resolvedTs > existingTs) {
         latestMap.set(pid, {
-            id: `pos-fallback-${pid}`,
-            transmitter_id: pid,
-            timestamp: rawTs || new Date().toISOString(),
-            lat: numLat,
-            lon: numLon,
-            lc: rawLc,
-            is_kalman: false,
-            speed_kmh: 0,
-            course: 0,
-            satellite: 'Fallback',
-            locationType: rawLocType,
-            locationClass: rawLocType === 'GPS' ? null : rawLc,
-            errorRadiusM: rawErr
+          ...resolvedPos,
+          id: existing ? existing.id : `pos-fallback-${pid}`,
         } as any);
       }
     });

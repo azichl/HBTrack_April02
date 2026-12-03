@@ -557,6 +557,25 @@ async function classifyAndPromoteBatch(db, rawRecords, onProgress) {
     const matchedBird = birdsByPtt.get(pttId) || (existingTx?.assigned_bird_ring ? birdsByRing.get(existingTx.assigned_bird_ring) : null);
 
     const txRef = db.collection("transmitters").doc(pttId);
+    const liveLastFixObj = {
+      type: latestFix.locationType === "GPS" ? "GPS" : "DOPPLER",
+      date: latestFix.fixTime,
+      lat: latestFix.lat,
+      lon: latestFix.lon,
+      ...(latestFix.locationType !== "GPS" && latestFix.locationClass ? { class: latestFix.locationClass } : {}),
+      errorRadiusM: Number(latestFix.errorRadiusM || 0),
+    };
+    const liveSpecificPatch = latestFix.locationType === "GPS"
+      ? { "live.lastGps": { date: latestFix.fixTime, lat: latestFix.lat, lon: latestFix.lon } }
+      : {
+          "live.lastDoppler": {
+            date: latestFix.fixTime,
+            lat: latestFix.lat,
+            lon: latestFix.lon,
+            class: latestFix.locationClass || "3",
+            errorRadiusM: Number(latestFix.errorRadiusM || 0),
+          },
+        };
 
     if (!existingTx) {
       // Discovered new transmitter!
@@ -582,14 +601,30 @@ async function classifyAndPromoteBatch(db, rawRecords, onProgress) {
         lastIngestAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         updatedBy: "pipeline",
+        live: {
+          lastFix: liveLastFixObj,
+          ...(latestFix.locationType === "GPS"
+            ? { lastGps: { date: latestFix.fixTime, lat: latestFix.lat, lon: latestFix.lon } }
+            : {
+                lastDoppler: {
+                  date: latestFix.fixTime,
+                  lat: latestFix.lat,
+                  lon: latestFix.lon,
+                  class: latestFix.locationClass || "3",
+                  errorRadiusM: Number(latestFix.errorRadiusM || 0),
+                },
+              }),
+        },
       };
       promoBatch.set(txRef, newTx, { merge: true });
       promoCount++;
       transmittersCreated++;
     } else {
-      // Check if incoming fix is newer than existing last_fix
+      // Check if incoming fix is newer than existing last_fix OR existing live.lastFix
       const currentFixMs = safeParseTimestamp(existingTx.lastFixAt || existingTx.last_fix);
+      const liveFixMs = safeParseTimestamp(existingTx.live?.lastFix?.date);
       const isNewer = isNaN(currentFixMs) || latestFixMs >= currentFixMs;
+      const isLiveStale = isNaN(liveFixMs) || latestFixMs >= liveFixMs || typeof existingTx.live?.lastFix !== "object";
 
       // Pipeline-owned fields update ONLY
       const updateData = {
@@ -607,6 +642,10 @@ async function classifyAndPromoteBatch(db, rawRecords, onProgress) {
         updateData.last_longitude = latestFix.lon;
         updateData.derived_status = "Active";
         if (bestBattery) updateData.battery_voltage = bestBattery;
+      }
+      if (isNewer || isLiveStale) {
+        updateData["live.lastFix"] = liveLastFixObj;
+        Object.assign(updateData, liveSpecificPatch);
       }
 
       // Link newly discovered bird without overwriting
@@ -673,35 +712,51 @@ async function verifyAndRepairPipeline(db, onProgress) {
 
   for (const docSnap of txSnap.docs) {
     const tx = docSnap.data();
-    const pttId = docSnap.id;
+    const pttId = normalizePtt(tx.platform_id || docSnap.id);
 
-    // Fetch accepted fixes for this PTT from argos_data
-    const fixesSnap = await db
-      .collection("argos_data")
-      .where("pttId", "==", pttId)
-      .where("accepted", "==", true)
-      .get();
+    // Fetch accepted fixes from BOTH argos_data and argos_positions for this PTT
+    const [fixesSnap, argosPosSnap] = await Promise.all([
+      db.collection("argos_data").where("pttId", "==", pttId).where("accepted", "==", true).get(),
+      db.collection("argos_positions").where("platformId", "==", pttId).get(),
+    ]);
 
-    if (fixesSnap.empty) continue;
+    if (fixesSnap.empty && argosPosSnap.empty) continue;
 
     let trueMaxFix = null;
     let maxTs = -Infinity;
 
-    fixesSnap.forEach((fDoc) => {
-      const f = fDoc.data();
-      const ts = safeParseTimestamp(f.fixTime);
-      if (!isNaN(ts) && ts > maxTs && isValidCoordinate(f.lat, f.lon)) {
+    const considerFixDoc = (f) => {
+      if (f.accepted === false || f.quality === "Invalid" || f.lc === "Z" || f.locationClass === "Z") return;
+      const fixDate = f.fixTime || f.locationDate || f.gpsLocDate || f.timestamp;
+      const ts = safeParseTimestamp(fixDate);
+      const fLat = Number(f.lat !== undefined ? f.lat : f.latitude);
+      const fLon = Number(f.lon !== undefined ? f.lon : f.longitude);
+      if (!isNaN(ts) && ts > maxTs && isValidCoordinate(fLat, fLon)) {
         maxTs = ts;
-        trueMaxFix = f;
+        trueMaxFix = {
+          fixTime: new Date(ts).toISOString(),
+          lat: fLat,
+          lon: fLon,
+          locationType: f.locationType || (f.lc === "GPS" || f.locationClass === "GPS" ? "GPS" : "DOPPLER"),
+          locationClass: f.locationClass || f.lc || "3",
+          errorRadiusM: Number(f.errorRadiusM || f.dopplerError || 0),
+        };
       }
-    });
+    };
+
+    fixesSnap.forEach((fDoc) => considerFixDoc(fDoc.data()));
+    argosPosSnap.forEach((fDoc) => considerFixDoc(fDoc.data()));
 
     if (!trueMaxFix) continue;
 
     const currFixMs = safeParseTimestamp(tx.lastFixAt || tx.last_fix);
+    const liveFixMs = safeParseTimestamp(tx.live?.lastFix?.date);
     const hasDrift =
       isNaN(currFixMs) ||
       Math.abs(currFixMs - maxTs) > 1000 ||
+      isNaN(liveFixMs) ||
+      Math.abs(liveFixMs - maxTs) > 1000 ||
+      typeof tx.live?.lastFix !== "object" ||
       tx.lat !== trueMaxFix.lat ||
       tx.lon !== trueMaxFix.lon;
 
@@ -714,6 +769,15 @@ async function verifyAndRepairPipeline(db, onProgress) {
         previousCoords: [tx.lat, tx.lon],
         correctedCoords: [trueMaxFix.lat, trueMaxFix.lon],
       });
+
+      const repairedLiveFix = {
+        type: String(trueMaxFix.locationType).toUpperCase() === "GPS" ? "GPS" : "DOPPLER",
+        date: trueMaxFix.fixTime,
+        lat: trueMaxFix.lat,
+        lon: trueMaxFix.lon,
+        ...(String(trueMaxFix.locationType).toUpperCase() !== "GPS" ? { class: trueMaxFix.locationClass } : {}),
+        errorRadiusM: Number(trueMaxFix.errorRadiusM || 0),
+      };
 
       batch.set(
         docSnap.ref,
@@ -728,6 +792,7 @@ async function verifyAndRepairPipeline(db, onProgress) {
           last_longitude: trueMaxFix.lon,
           derived_status: "Active",
           repairedAt: new Date().toISOString(),
+          "live.lastFix": repairedLiveFix,
         },
         { merge: true }
       );
@@ -1291,11 +1356,23 @@ async function ingestPositionsCore(db, options = {}, onProgress) {
       const locDateMs = safeParseTimestamp(fixObj.locationDate);
       if (fixObj.locationType === "GPS") {
         if (!newestGpsPerPtt[ptt] || locDateMs > newestGpsPerPtt[ptt].ms) {
-          newestGpsPerPtt[ptt] = { ms: locDateMs, iso: fixObj.locationDate };
+          newestGpsPerPtt[ptt] = {
+            ms: locDateMs,
+            iso: fixObj.locationDate,
+            lat: fixObj.lat,
+            lon: fixObj.lon,
+          };
         }
       } else {
         if (!newestDopplerPerPtt[ptt] || locDateMs > newestDopplerPerPtt[ptt].ms) {
-          newestDopplerPerPtt[ptt] = { ms: locDateMs, iso: fixObj.locationDate };
+          newestDopplerPerPtt[ptt] = {
+            ms: locDateMs,
+            iso: fixObj.locationDate,
+            lat: fixObj.lat,
+            lon: fixObj.lon,
+            class: fixObj.locationClass || fixObj.lc || "3",
+            errorRadiusM: Number(fixObj.errorRadiusM || 0),
+          };
         }
       }
     }
@@ -1334,25 +1411,46 @@ async function ingestPositionsCore(db, options = {}, onProgress) {
 
   const allPtts = new Set([...Object.keys(newestGpsPerPtt), ...Object.keys(newestDopplerPerPtt)]);
   for (const ptt of allPtts) {
-    const latestGps = newestGpsPerPtt[ptt]?.iso;
-    const latestDop = newestDopplerPerPtt[ptt]?.iso;
-    const maxDate = (newestGpsPerPtt[ptt]?.ms || 0) >= (newestDopplerPerPtt[ptt]?.ms || 0)
-      ? latestGps
-      : latestDop;
+    const latestGps = newestGpsPerPtt[ptt];
+    const latestDop = newestDopplerPerPtt[ptt];
+    const maxEntry = (latestGps?.ms || 0) >= (latestDop?.ms || 0)
+      ? (latestGps ? { ...latestGps, type: "GPS", errorRadiusM: 0 } : null)
+      : (latestDop ? { ...latestDop, type: "DOPPLER" } : null);
 
-    const txRef = db.collection("transmitters").doc(`trans-${ptt}`);
+    // Update canonical doc `{ptt}` (and legacy `trans-${ptt}` only if it exists without `{ptt}`)
+    const txRef = db.collection("transmitters").doc(ptt);
     const updateData = {};
-    if (maxDate) {
-      updateData.last_fix = maxDate;
-      updateData["live.lastFix"] = maxDate;
+    if (maxEntry) {
+      updateData.last_fix = maxEntry.iso;
+      updateData.lastFixAt = maxEntry.iso;
+      updateData.lat = maxEntry.lat;
+      updateData.lon = maxEntry.lon;
+      updateData.latitude = maxEntry.lat;
+      updateData.longitude = maxEntry.lon;
+      updateData.last_latitude = maxEntry.lat;
+      updateData.last_longitude = maxEntry.lon;
+      updateData["live.lastFix"] = {
+        type: maxEntry.type,
+        date: maxEntry.iso,
+        lat: maxEntry.lat,
+        lon: maxEntry.lon,
+        ...(maxEntry.class ? { class: maxEntry.class } : {}),
+        errorRadiusM: maxEntry.errorRadiusM || 0,
+      };
     }
     if (latestGps) {
-      updateData.last_gps = latestGps;
-      updateData["live.lastGps"] = latestGps;
+      updateData.last_gps = latestGps.iso;
+      updateData["live.lastGps"] = { date: latestGps.iso, lat: latestGps.lat, lon: latestGps.lon };
     }
     if (latestDop) {
-      updateData.last_doppler = latestDop;
-      updateData["live.lastDoppler"] = latestDop;
+      updateData.last_doppler = latestDop.iso;
+      updateData["live.lastDoppler"] = {
+        date: latestDop.iso,
+        lat: latestDop.lat,
+        lon: latestDop.lon,
+        class: latestDop.class || "3",
+        errorRadiusM: latestDop.errorRadiusM || 0,
+      };
     }
 
     if (Object.keys(updateData).length > 0) {

@@ -288,7 +288,7 @@ export const loadLatestPositionsPerTransmitter = async (transmitterIds: (string 
           collection(db, colName),
           where(fieldName, '==', val),
           orderBy('timestamp', 'desc'),
-          limit(2)
+          limit(15)
         )).then(snap => snap.docs.map(d => ({ docId: d.id, colName, ...d.data() })))
         .catch(() => []);
       };
@@ -312,35 +312,49 @@ export const loadLatestPositionsPerTransmitter = async (transmitterIds: (string 
             numLon = Math.abs(numLon);
           }
 
-          const isGps = d.locationType === 'GPS' || (!d.locationType && (!d.lc || d.lc === 'GPS'));
+          if (d.accepted === false || d.quality === 'Invalid') return null;
+
+          const rawLcStr = String(d.locationClass ?? d.lc ?? '').trim();
+          const isGps = String(d.locationType || '').toUpperCase().includes('GPS') || (!d.locationType && (!rawLcStr || rawLcStr.toUpperCase() === 'GPS'));
+          const locType: 'GPS' | 'DOPPLER' = isGps ? 'GPS' : 'DOPPLER';
+          const locClass = locType === 'GPS' ? null : (rawLcStr && rawLcStr.toUpperCase() !== 'GPS' ? rawLcStr : 'Z');
+          if (locClass === 'Z') return null;
+
+          const errRadiusM = locType === 'GPS' ? 0 : Math.max(0, Number(d.errorRadiusM ?? d.dopplerError ?? 0) || 0);
+          if (locType === 'DOPPLER' && errRadiusM > 2000) return null;
+
           const rawDataStr = String(d.rawData || d.raw_data || '').trim().toLowerCase();
-          let trueTs = (d.locationDate || d.gpsLocDate || d.location?.locationDate || d.dateOfPosition)
-            ? (d.locationDate || d.gpsLocDate || d.location?.locationDate || d.dateOfPosition)
+          let trueTs = (d.locationDate || d.gpsLocDate || d.location?.locationDate || d.dateOfPosition || d.fixTime)
+            ? (d.locationDate || d.gpsLocDate || d.location?.locationDate || d.dateOfPosition || d.fixTime)
             : (isGps && rawDataStr && KNOWN_CLS_RAW_LOCATION_DATES[rawDataStr]
                 ? KNOWN_CLS_RAW_LOCATION_DATES[rawDataStr]
-                : (d.timestamp || d.date || d.msgDatetime));
+                : (isGps ? null : (d.timestamp || d.date || d.msgDatetime)));
 
-          if (!trueTs) {
-            trueTs = d.timestamp || d.date || d.msgDatetime || new Date().toISOString();
-          }
+          if (!trueTs) return null;
 
-          let finalTs = String(trueTs);
+          const tsMs = safeParseDate(trueTs);
+          if (isNaN(tsMs) || tsMs <= 0) return null;
+          const finalTs = new Date(tsMs).toISOString();
 
           return {
             id: d.docId || `pos-${d.id || Date.now()}`,
             transmitter_id: idStr,
             timestamp: finalTs,
+            locationDate: finalTs,
             lat: parsedLat,
             lon: numLon,
-            lc: d.lc || (d.locationType === 'Doppler' ? '3' : 'GPS'),
+            lc: (locType === 'GPS' ? 'GPS' : (locClass || '3')) as any,
+            locationClass: locClass,
+            errorRadiusM: errRadiusM,
             is_kalman: false,
             speed_kmh: Number(d.speed_kmh || d.speed || 0),
             course: Number(d.course || 0),
-            satellite: d.satellite || 'GPS',
-            locationType: d.locationType || 'GPS'
+            battery_voltage: d.battery_voltage !== undefined ? Number(d.battery_voltage) : undefined,
+            satellite: d.satellite || (locType === 'GPS' ? 'GPS' : 'Argos'),
+            locationType: locType
           };
-        }).filter(item => {
-          return isValidCoordinate(item.lat, item.lon);
+        }).filter((item): item is NonNullable<typeof item> => {
+          return Boolean(item && isValidCoordinate(item.lat, item.lon));
         });
 
         if (normalized.length === 0) return null;
@@ -1297,6 +1311,226 @@ export const syncTransmittersFromArgosData = async (): Promise<{
     console.error('[Firestore] Error in syncTransmittersFromArgosData:', error);
     throw error;
   }
+};
+
+/**
+ * Reconciles transmitter summary fields (`last_fix`, `lastFixAt`, `lat`, `lon`, `live.lastFix`)
+ * against the authoritative latest valid fixes in `argos_positions` and `positions` WITHOUT full scanning
+ * the entire database. Repairs any drifted transmitters (e.g. stale `live.lastFix`) in Firestore and returns
+ * the corrected transmitter list + fresh latest positions.
+ */
+export const reconcileTransmittersWithLatestFixes = async (
+  transmitters: Transmitter[],
+  options: { checkAllPerTransmitter?: boolean } = {}
+): Promise<{
+  transmitters: Transmitter[];
+  repairedCount: number;
+  latestPositionsMap: Map<string, Position>;
+}> => {
+  const { checkAllPerTransmitter = false } = options;
+  const latestMap = new Map<string, Position>();
+
+  const extractNormalizedFix = (d: any, docId: string): Position | null => {
+    const pid = normalizePttId(String(d.platformId || d.pttId || d.transmitter_id || ''));
+    if (!pid) return null;
+    if (d.accepted === false || d.quality === 'Invalid') return null;
+
+    const lat = Number(d.lat ?? d.latitude);
+    let lon = Number(d.lon ?? d.longitude);
+    if (!isValidCoordinate(lat, lon)) return null;
+    if (pid === '242086' && lon < 0) lon = Math.abs(lon);
+
+    const rawLcStr = String(d.locationClass ?? d.lc ?? '').trim();
+    const isGps =
+      String(d.locationType || '').toUpperCase().includes('GPS') ||
+      (!d.locationType && (!rawLcStr || rawLcStr.toUpperCase() === 'GPS'));
+    const locType: 'GPS' | 'DOPPLER' = isGps ? 'GPS' : 'DOPPLER';
+    const locClass = locType === 'GPS' ? null : (rawLcStr && rawLcStr.toUpperCase() !== 'GPS' ? rawLcStr : 'Z');
+    if (locClass === 'Z') return null;
+
+    const errRadiusM = locType === 'GPS' ? 0 : Math.max(0, Number(d.errorRadiusM ?? d.dopplerError ?? 0) || 0);
+    if (locType === 'DOPPLER' && errRadiusM > 2000) return null;
+
+    const rawDataStr = String(d.rawData || d.raw_data || '').trim().toLowerCase();
+    const rawTs =
+      d.locationDate ||
+      d.gpsLocDate ||
+      d.location?.locationDate ||
+      d.dateOfPosition ||
+      d.fixTime ||
+      (isGps && rawDataStr && KNOWN_CLS_RAW_LOCATION_DATES[rawDataStr]
+        ? KNOWN_CLS_RAW_LOCATION_DATES[rawDataStr]
+        : isGps
+          ? null
+          : d.timestamp || d.date || d.msgDatetime);
+    if (!rawTs) return null;
+
+    const tsMs = safeParseTimestamp(rawTs);
+    if (isNaN(tsMs) || tsMs <= 0) return null;
+    const isoTs = new Date(tsMs).toISOString();
+
+    return {
+      id: docId || `pos-${pid}-latest`,
+      transmitter_id: pid,
+      timestamp: isoTs,
+      locationDate: isoTs,
+      lat,
+      lon,
+      lc: (locType === 'GPS' ? 'GPS' : (locClass || '3')) as any,
+      locationClass: locClass,
+      errorRadiusM: errRadiusM,
+      is_kalman: false,
+      speed_kmh: Number(d.speed_kmh || d.speed || 0),
+      course: Number(d.course || 0),
+      battery_voltage: d.battery_voltage !== undefined ? Number(d.battery_voltage) : undefined,
+      satellite: d.satellite || (locType === 'GPS' ? 'GPS' : 'Argos'),
+      locationType: locType,
+    } as Position;
+  };
+
+  const considerFix = (pos: Position | null) => {
+    if (!pos) return;
+    const pid = pos.transmitter_id;
+    const prev = latestMap.get(pid);
+    if (!prev) {
+      latestMap.set(pid, pos);
+      return;
+    }
+    const prevMs = safeParseTimestamp(prev.timestamp);
+    const nextMs = safeParseTimestamp(pos.timestamp);
+    if (nextMs > prevMs || (nextMs === prevMs && pos.locationType === 'GPS' && prev.locationType !== 'GPS')) {
+      latestMap.set(pid, pos);
+    }
+  };
+
+  // Phase 1: Bounded fleet-wide sweep of latest 600 argos_positions + 600 positions (2 queries total)
+  const [recentArgos, recentPos] = await Promise.all([
+    getDocs(query(collection(db, 'argos_positions'), orderBy('timestamp', 'desc'), limit(600))).catch(() => null),
+    getDocs(query(collection(db, 'positions'), orderBy('timestamp', 'desc'), limit(600))).catch(() => null),
+  ]);
+
+  recentArgos?.forEach((d) => considerFix(extractNormalizedFix(d.data(), d.id)));
+  recentPos?.forEach((d) => considerFix(extractNormalizedFix(d.data(), d.id)));
+
+  // Phase 2: Check remaining transmitters not hit in Phase 1 (during Sync with Argos, or when drifted/missing)
+  const allPids = Array.from(
+    new Set(
+      transmitters
+        .map((t) => normalizePttId(String(t.platform_id || t.id || '')))
+        .filter(Boolean)
+    )
+  );
+  const pidsForTargetedLookup = allPids.filter((pid) => {
+    if (latestMap.has(pid)) return false;
+    if (checkAllPerTransmitter) return true;
+    const tx = transmitters.find((t) => normalizePttId(String(t.platform_id || t.id)) === pid);
+    if (!tx) return false;
+    const hasCoords = isValidCoordinate(
+      Number(tx.lat ?? (tx as any).latitude ?? tx.live?.lastFix?.lat),
+      Number(tx.lon ?? (tx as any).longitude ?? tx.live?.lastFix?.lon)
+    );
+    const liveFixDate = typeof tx.live?.lastFix === 'object' ? (tx.live.lastFix as any)?.date : undefined;
+    const lastFixMs = safeParseTimestamp(tx.last_fix || (tx as any).lastFixAt);
+    const liveFixMs = safeParseTimestamp(liveFixDate);
+    return !hasCoords || isNaN(lastFixMs) || (!isNaN(liveFixMs) && Math.abs(lastFixMs - liveFixMs) > 60_000);
+  });
+
+  for (let i = 0; i < pidsForTargetedLookup.length; i += 15) {
+    const chunk = pidsForTargetedLookup.slice(i, i + 15);
+    const perTx = await loadLatestPositionsPerTransmitter(chunk);
+    perTx.forEach((p) => considerFix(p as Position));
+  }
+
+  // Phase 3: Detect drift between latestMap and transmitter summary docs and repair in Firestore
+  let repairedCount = 0;
+  const repairWrites: Array<{ id: string; data: Partial<Transmitter> & Record<string, any> }> = [];
+
+  const updatedTransmitters = transmitters.map((tx) => {
+    const pid = normalizePttId(String(tx.platform_id || tx.id || ''));
+    const fresh = pid ? latestMap.get(pid) : undefined;
+    if (!fresh) return tx;
+
+    const freshMs = safeParseTimestamp(fresh.timestamp);
+    const liveObj = tx.live && typeof tx.live === 'object' ? tx.live : {};
+    const liveLastFixDate = typeof liveObj.lastFix === 'object' ? (liveObj.lastFix as any)?.date : undefined;
+    const liveFixMs = safeParseTimestamp(liveLastFixDate);
+    const topFixMs = safeParseTimestamp(tx.last_fix || (tx as any).lastFixAt);
+
+    const needsRepair =
+      isNaN(topFixMs) ||
+      freshMs > topFixMs + 1000 ||
+      isNaN(liveFixMs) ||
+      freshMs > liveFixMs + 1000 ||
+      typeof liveObj.lastFix !== 'object' ||
+      tx.lat !== fresh.lat ||
+      tx.lon !== fresh.lon;
+
+    if (!needsRepair) return tx;
+
+    const nextLiveFix = {
+      type: fresh.locationType || 'GPS',
+      date: fresh.timestamp,
+      lat: fresh.lat,
+      lon: fresh.lon,
+      class: (fresh as any).locationClass || (fresh.locationType === 'GPS' ? undefined : fresh.lc),
+      errorRadiusM: (fresh as any).errorRadiusM || 0,
+    };
+
+    const nextLive: any = {
+      ...liveObj,
+      lastFix: nextLiveFix,
+      ...(fresh.locationType === 'GPS'
+        ? { lastGps: { date: fresh.timestamp, lat: fresh.lat, lon: fresh.lon } }
+        : {
+            lastDoppler: {
+              date: fresh.timestamp,
+              lat: fresh.lat,
+              lon: fresh.lon,
+              class: (fresh as any).locationClass || String(fresh.lc || '3'),
+              errorRadiusM: (fresh as any).errorRadiusM || 0,
+            },
+          }),
+    };
+
+    const patch: Record<string, any> = {
+      last_fix: fresh.timestamp,
+      lastFixAt: fresh.timestamp,
+      lat: fresh.lat,
+      lon: fresh.lon,
+      latitude: fresh.lat,
+      longitude: fresh.lon,
+      last_latitude: fresh.lat,
+      last_longitude: fresh.lon,
+      live: nextLive,
+    };
+    const freshBatt = (fresh as any).battery_voltage;
+    if (freshBatt !== undefined && !isNaN(Number(freshBatt))) {
+      patch.battery_voltage = Number(freshBatt);
+    }
+
+    repairWrites.push({ id: tx.id || pid, data: patch });
+    repairedCount++;
+
+    return {
+      ...tx,
+      ...patch,
+    } as Transmitter;
+  });
+
+  if (repairWrites.length > 0) {
+    try {
+      await batchWriteDocuments('transmitters', repairWrites);
+      console.log(`[Firestore] Reconciled & repaired ${repairedCount} transmitter(s) whose last_fix/live.lastFix had drifted.`);
+    } catch (err) {
+      console.warn('[Firestore] Failed to persist transmitter drift repair batch:', err);
+    }
+  }
+
+  return {
+    transmitters: updatedTransmitters,
+    repairedCount,
+    latestPositionsMap: latestMap,
+  };
 };
 
 /**

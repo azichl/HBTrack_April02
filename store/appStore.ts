@@ -18,8 +18,10 @@ import {
   recordStatusTransition, loadStatusHistoryForTransmitter, loadAllStatusHistory,
   saveLastIngestTime, loadLastIngestTime, subscribeToLastIngestTime,
   clearTransmitterHistoryCache, syncTransmittersFromArgosData,
+  reconcileTransmittersWithLatestFixes,
   saveGarminTrack, loadGarminTracks, deleteGarminTrackFromFirestore, hydrateGarminTrackChunks
 } from '../services/firestoreService';
+import { buildDerivedLatestPosition, resolveLatestTransmitterFix } from '../src/utils/resolveLatestTransmitterFix';
 import type { GarminTrack } from '../utils/gpxParser';
 import { analyzePositionsForAlerts } from '../services/alertService';
 import { decodeBatteryVoltage, KNOWN_CLS_RAW_LOCATION_DATES } from '../services/argosService';
@@ -381,6 +383,10 @@ export const deduplicateTransmitters = (transmitters: Transmitter[]): {
     let mergedManualOverride = base.manual_status_override;
     let mergedBattery = base.battery_voltage;
     let latestLastFix = base.last_fix || '';
+    let latestLat = base.lat;
+    let latestLon = base.lon;
+    let bestFixMs = -Infinity;
+    let bestLiveObj = base.live;
     let derivedStatus = base.derived_status;
     let status = base.status || 'active';
 
@@ -400,11 +406,25 @@ export const deduplicateTransmitters = (transmitters: Transmitter[]): {
       if (t.battery_voltage !== undefined && (mergedBattery === undefined || t.battery_voltage > mergedBattery)) {
         mergedBattery = t.battery_voltage;
       }
-      if (t.last_fix) {
-        const tTs = safeParseDate(t.last_fix);
-        const currTs = safeParseDate(latestLastFix);
-        if (!isNaN(tTs) && (isNaN(currTs) || tTs > currTs)) {
-          latestLastFix = t.last_fix;
+      const resolved = resolveLatestTransmitterFix(t);
+      const candMs = resolved ? resolved.tsMs : safeParseDate(t.last_fix || (t as any).lastFixAt);
+      if (!isNaN(candMs) && candMs > bestFixMs) {
+        bestFixMs = candMs;
+        latestLastFix = resolved ? resolved.timestamp : (t.last_fix || latestLastFix);
+        if (resolved) {
+          latestLat = resolved.lat;
+          latestLon = resolved.lon;
+          bestLiveObj = {
+            ...(t.live && typeof t.live === 'object' ? t.live : {}),
+            lastFix: {
+              type: resolved.locationType,
+              date: resolved.timestamp,
+              lat: resolved.lat,
+              lon: resolved.lon,
+              ...(resolved.locationClass ? { class: resolved.locationClass } : {}),
+              errorRadiusM: resolved.errorRadiusM,
+            },
+          };
         }
       }
       // If one status is 'Active' or 'Potential Mortality' and another is 'Static test', prefer the active status if bird is assigned
@@ -430,6 +450,15 @@ export const deduplicateTransmitters = (transmitters: Transmitter[]): {
       manual_status_override: mergedManualOverride,
       battery_voltage: mergedBattery,
       last_fix: latestLastFix,
+      ...(latestLat !== undefined && latestLon !== undefined ? {
+        lat: latestLat,
+        lon: latestLon,
+        latitude: latestLat,
+        longitude: latestLon,
+        last_latitude: latestLat,
+        last_longitude: latestLon,
+      } : {}),
+      ...(bestLiveObj ? { live: bestLiveObj } : {}),
       derived_status: derivedStatus,
       status: status
     };
@@ -1822,47 +1851,10 @@ export const useAppStore = create<AppState>()(
             });
           }
 
-          // FAST BOOT: Derive initial live positions directly from transmitter summary docs (0 network reads, 0 ms)
+          // FAST BOOT: Derive initial live positions using canonical max(timestamp) across all transmitter fields
           const fsPositions: Position[] = fsTransmitters
-            .filter(t => {
-              const liveFix = t.live?.lastFix || t.live?.lastGps || t.live?.lastDoppler;
-              const rawLat = liveFix?.lat ?? t.lat ?? t.latitude ?? t.last_latitude;
-              const rawLon = liveFix?.lon ?? t.lon ?? t.longitude ?? t.last_longitude;
-              return isValidCoordinate(rawLat, rawLon);
-            })
-            .map(t => {
-              const liveFix = t.live?.lastFix || t.live?.lastGps || t.live?.lastDoppler;
-              const rawLat = liveFix?.lat ?? t.lat ?? t.latitude ?? t.last_latitude;
-              const rawLon = liveFix?.lon ?? t.lon ?? t.longitude ?? t.last_longitude;
-              const pLat = Number(rawLat);
-              let pLon = Number(rawLon);
-              if (String(t.platform_id) === '242086' && pLon < 0) pLon = Math.abs(pLon);
-
-              const txAny = t as any;
-              const locType = ((liveFix as any)?.type || 'GPS') as 'GPS' | 'DOPPLER';
-              const locClass = locType === 'GPS' ? null : ((liveFix as any)?.class || '3');
-              const errRadius = locType === 'GPS' ? 0 : ((liveFix as any)?.errorRadiusM || 0);
-              const fixDate = liveFix?.date || t.last_fix || txAny.lastFixAt || txAny.updatedAt || new Date().toISOString();
-
-              return {
-                id: `pos-${t.platform_id}-latest`,
-                transmitter_id: String(t.platform_id),
-                timestamp: fixDate,
-                locationDate: fixDate,
-                lat: pLat,
-                lon: pLon,
-                lc: (locType === 'GPS' ? 'GPS' : (locClass || '3')) as any,
-                locationClass: locClass,
-                errorRadiusM: errRadius,
-                is_kalman: false,
-                speed_kmh: Number(txAny.speed_kmh || 0),
-                course: Number(txAny.course || 0),
-                altitude: Number(txAny.altitude || 0),
-                battery_voltage: t.battery_voltage,
-                satellite: locType === 'GPS' ? 'GPS' : 'Argos',
-                locationType: locType
-              };
-            });
+            .map(t => buildDerivedLatestPosition(t))
+            .filter((p): p is Position => p !== null);
 
           // Ensure bidirectional ID linking between transmitters and birds
           fsTransmitters.forEach(t => {
@@ -2003,6 +1995,50 @@ export const useAppStore = create<AppState>()(
 
           console.log(`[AppStore] Firestore init complete: ${mergedTransmitters.length} transmitters, ${mergedBirds.length} birds, ${recentPositions.length} positions, role: ${role}`);
 
+          // Background reconciliation (2 bounded queries): detect & heal any transmitters whose
+          // summary doc (`last_fix`/`live.lastFix`) drifted behind newer fixes in `argos_positions`/`positions`
+          fireAndForget(async () => {
+            try {
+              const { transmitters: reconciledTxs, repairedCount, latestPositionsMap } =
+                await reconcileTransmittersWithLatestFixes(get().transmitters, { checkAllPerTransmitter: false });
+              if (repairedCount > 0 || latestPositionsMap.size > 0) {
+                const currentState = get();
+                const currentPositions = currentState.positions;
+                const mergedPosByPid = new Map<string, Position>();
+                for (const p of currentPositions) {
+                  const pid = String(p.transmitter_id || (p as any).platformId || '').replace(/^trans-/, '').trim();
+                  if (!pid) continue;
+                  const prev = mergedPosByPid.get(pid);
+                  if (!prev || safeParseDate(p.timestamp) > safeParseDate(prev.timestamp)) {
+                    mergedPosByPid.set(pid, p);
+                  }
+                }
+                for (const [pid, fresh] of latestPositionsMap.entries()) {
+                  const prev = mergedPosByPid.get(pid);
+                  if (!prev || safeParseDate(fresh.timestamp) > safeParseDate(prev.timestamp)) {
+                    mergedPosByPid.set(pid, { ...fresh, id: `pos-${pid}-latest` });
+                  }
+                }
+                const nextTxs = filterTransmittersForUser(
+                  reconciledTxs,
+                  currentState.currentUserIosPttVisibility,
+                  currentState.currentUserIosVisiblePtts,
+                  currentState.currentUserRole
+                );
+                const nextPos = filterPositionsForUser(
+                  Array.from(mergedPosByPid.values()),
+                  reconciledTxs,
+                  currentState.currentUserIosPttVisibility,
+                  currentState.currentUserIosVisiblePtts,
+                  currentState.currentUserRole
+                );
+                set({ transmitters: nextTxs, positions: nextPos, lastSaved: new Date().toISOString() });
+              }
+            } catch (err) {
+              console.warn('[AppStore] Background drift reconciliation warning:', err);
+            }
+          });
+
         } catch (error) {
           console.error('[AppStore] Firestore init error:', error);
           set({ firestoreReady: true });
@@ -2126,52 +2162,22 @@ export const useAppStore = create<AppState>()(
             }
           });
 
-          // Derive live positions directly from transmitter summary docs (0 network reads, 0 ms)
-          const derivedPositions: Position[] = dedupTransmitters
-            .filter(t => {
-              const liveFix = t.live?.lastFix || t.live?.lastGps || t.live?.lastDoppler;
-              const rawLat = liveFix?.lat ?? t.lat ?? t.latitude ?? t.last_latitude;
-              const rawLon = liveFix?.lon ?? t.lon ?? t.longitude ?? t.last_longitude;
-              return isValidCoordinate(rawLat, rawLon);
-            })
-            .map(t => {
-              const liveFix = t.live?.lastFix || t.live?.lastGps || t.live?.lastDoppler;
-              const rawLat = liveFix?.lat ?? t.lat ?? t.latitude ?? t.last_latitude;
-              const rawLon = liveFix?.lon ?? t.lon ?? t.longitude ?? t.last_longitude;
-              const pLat = Number(rawLat);
-              let pLon = Number(rawLon);
-              if (String(t.platform_id) === '242086' && pLon < 0) pLon = Math.abs(pLon);
+          // Reconcile all transmitters against authoritative latest fixes in argos_positions + positions
+          const {
+            transmitters: reconciledTransmitters,
+            latestPositionsMap,
+          } = await reconcileTransmittersWithLatestFixes(dedupTransmitters, { checkAllPerTransmitter: true });
+          const reconciledPositionsPool = Array.from(latestPositionsMap.values());
 
-              const txAny = t as any;
-              const locType = ((liveFix as any)?.type || 'GPS') as 'GPS' | 'DOPPLER';
-              const locClass = locType === 'GPS' ? null : ((liveFix as any)?.class || '3');
-              const errRadius = locType === 'GPS' ? 0 : ((liveFix as any)?.errorRadiusM || 0);
-              const fixDate = liveFix?.date || t.last_fix || txAny.lastFixAt || txAny.updatedAt || new Date().toISOString();
-
-              return {
-                id: `pos-${t.platform_id}-latest`,
-                transmitter_id: String(t.platform_id),
-                timestamp: fixDate,
-                locationDate: fixDate,
-                lat: pLat,
-                lon: pLon,
-                lc: (locType === 'GPS' ? 'GPS' : (locClass || '3')) as any,
-                locationClass: locClass,
-                errorRadiusM: errRadius,
-                is_kalman: false,
-                speed_kmh: Number(txAny.speed_kmh || 0),
-                course: Number(txAny.course || 0),
-                altitude: Number(txAny.altitude || 0),
-                battery_voltage: t.battery_voltage,
-                satellite: locType === 'GPS' ? 'GPS' : 'Argos',
-                locationType: locType
-              };
-            });
+          // Derive live positions using canonical max(timestamp) across all fields + reconciled positions
+          const derivedPositions: Position[] = reconciledTransmitters
+            .map(t => buildDerivedLatestPosition(t, reconciledPositionsPool))
+            .filter((p): p is Position => p !== null);
 
           // Apply user visibility filtering
           const { currentUserIosPttVisibility, currentUserIosVisiblePtts, currentUserRole } = get();
-          const filteredTransmitters = filterTransmittersForUser(dedupTransmitters, currentUserIosPttVisibility, currentUserIosVisiblePtts, currentUserRole);
-          const filteredPositions = filterPositionsForUser(derivedPositions, dedupTransmitters, currentUserIosPttVisibility, currentUserIosVisiblePtts, currentUserRole);
+          const filteredTransmitters = filterTransmittersForUser(reconciledTransmitters, currentUserIosPttVisibility, currentUserIosVisiblePtts, currentUserRole);
+          const filteredPositions = filterPositionsForUser(derivedPositions, reconciledTransmitters, currentUserIosPttVisibility, currentUserIosVisiblePtts, currentUserRole);
 
           set({
             transmitters: filteredTransmitters,
@@ -2233,47 +2239,11 @@ export const useAppStore = create<AppState>()(
 
           const filteredTransmitters = filterTransmittersForUser(deduplicated, currentUserIosPttVisibility, currentUserIosVisiblePtts, currentUserRole);
           
-          // Keep positions synchronized in real-time from transmitter updates without extra collection reads
+          // Keep positions synchronized in real-time without losing fresher in-store positions
+          const existingStorePositions = get().positions || [];
           const syncPositions: Position[] = filteredTransmitters
-            .filter(t => {
-              const liveFix = t.live?.lastFix || t.live?.lastGps || t.live?.lastDoppler;
-              const rawLat = liveFix?.lat ?? t.lat ?? t.latitude ?? t.last_latitude;
-              const rawLon = liveFix?.lon ?? t.lon ?? t.longitude ?? t.last_longitude;
-              return isValidCoordinate(rawLat, rawLon);
-            })
-            .map(t => {
-              const liveFix = t.live?.lastFix || t.live?.lastGps || t.live?.lastDoppler;
-              const rawLat = liveFix?.lat ?? t.lat ?? t.latitude ?? t.last_latitude;
-              const rawLon = liveFix?.lon ?? t.lon ?? t.longitude ?? t.last_longitude;
-              const pLat = Number(rawLat);
-              let pLon = Number(rawLon);
-              if (String(t.platform_id) === '242086' && pLon < 0) pLon = Math.abs(pLon);
-
-              const txAny = t as any;
-              const locType = ((liveFix as any)?.type || 'GPS') as 'GPS' | 'DOPPLER';
-              const locClass = locType === 'GPS' ? null : ((liveFix as any)?.class || '3');
-              const errRadius = locType === 'GPS' ? 0 : ((liveFix as any)?.errorRadiusM || 0);
-              const fixDate = liveFix?.date || t.last_fix || txAny.lastFixAt || txAny.updatedAt || new Date().toISOString();
-
-              return {
-                id: `pos-${t.platform_id}-latest`,
-                transmitter_id: String(t.platform_id),
-                timestamp: fixDate,
-                locationDate: fixDate,
-                lat: pLat,
-                lon: pLon,
-                lc: (locType === 'GPS' ? 'GPS' : (locClass || '3')) as any,
-                locationClass: locClass,
-                errorRadiusM: errRadius,
-                is_kalman: false,
-                speed_kmh: Number(txAny.speed_kmh || 0),
-                course: Number(txAny.course || 0),
-                altitude: Number(txAny.altitude || 0),
-                battery_voltage: t.battery_voltage,
-                satellite: locType === 'GPS' ? 'GPS' : 'Argos',
-                locationType: locType
-              };
-            });
+            .map(t => buildDerivedLatestPosition(t, existingStorePositions))
+            .filter((p): p is Position => p !== null);
 
           set({ transmitters: filteredTransmitters, positions: syncPositions, lastSaved: new Date().toISOString() });
         });
@@ -2308,11 +2278,15 @@ export const useAppStore = create<AppState>()(
           // Merge incoming new positions into the store (retaining recent ones, pruning stale ones)
           set((state) => {
             const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
-            // Prune positions older than 24h to keep array bounded and prevent memory ballooning
-            const currentPositions = state.positions.filter(cp => {
+            // Always retain each transmitter's canonical `-latest` summary position even if older than 24h;
+            // only prune older raw non-summary stream fixes to keep array bounded.
+            const latestSummaries = state.positions.filter(cp => String(cp.id || '').endsWith('-latest'));
+            const recentStream = state.positions.filter(cp => {
+              if (String(cp.id || '').endsWith('-latest')) return false;
               const t = new Date(cp.timestamp || (cp as any).locationDate || 0).getTime();
               return isNaN(t) || t >= cutoffMs;
             });
+            const currentPositions = [...latestSummaries, ...recentStream];
             let changed = false;
 
             const { currentUserIosPttVisibility, currentUserIosVisiblePtts, currentUserRole } = get();
@@ -2346,10 +2320,10 @@ export const useAppStore = create<AppState>()(
                }
             });
 
-            // Bound positions to maximum 1000 records to prevent memory leak
-            const boundedPositions = currentPositions.length > 1000 
-              ? currentPositions.slice(-1000) 
-              : currentPositions;
+            // Preserve all `-latest` per-transmitter summaries and bound recent stream fixes to 1000 records
+            const finalLatest = currentPositions.filter(cp => String(cp.id || '').endsWith('-latest'));
+            const finalStream = currentPositions.filter(cp => !String(cp.id || '').endsWith('-latest')).slice(-1000);
+            const boundedPositions = [...finalLatest, ...finalStream];
 
             return changed ? { positions: boundedPositions } : {};
           });
