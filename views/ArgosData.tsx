@@ -6,7 +6,18 @@ import { useSortableTable, SortableHeader } from '../components/TableComponents'
 import { BulkActionsToolbar } from '../components/BulkActionsToolbar';
 import { formatDateTime, formatUtcDateTime, normalizePttId, safeParseTimestamp, isValidCoordinate } from '../utils/formatting';
 import { buildFixes, fixId, parseUtc, type RawFix, type Fix } from '../utils/positionsEngine';
-import { loadAllArgosPositions, loadAllPositions, deleteArgosPositions, clearAllTrackingData, deleteCoordinateRecord, getArgosTransmitterIds, saveDocument, bulkDeleteRecords, bulkUpdateRecords, clearTransmitterHistoryCache } from '../services/firestoreService';
+import { loadDatabaseManagerRecords, clearAllTrackingData, deleteCoordinateRecord, getArgosTransmitterIds, saveDocument, bulkDeleteRecords, bulkUpdateRecords, clearTransmitterHistoryCache } from '../services/firestoreService';
+import {
+  DatabaseAdvancedFilter,
+  filterDatabaseRecords,
+  getDefaultDatabaseFilter,
+  HistoryPreset,
+  isDefaultDatabaseFilter,
+  LocationAccuracyFilter,
+  LocationTypeFilter,
+  parseDeviceIdsInput,
+  resolveDatabaseWindow,
+} from '../src/utils/databaseManagerFilter';
 import { KNOWN_CLS_RAW_LOCATION_DATES } from '../services/argosService';
 import { CustomSelect } from '../components/CustomSelect';
 import Draggable from 'react-draggable';
@@ -19,6 +30,7 @@ type DateRangeType = 'latest' | '7d' | '30d' | 'custom';
 export const ArgosData = () => {
   const { 
     timeZone,
+    transmitters: storeTransmitters = [],
     isArgosModalOpen: isModalOpen,
     setIsArgosModalOpen: setIsModalOpen,
     editingRecordId,
@@ -51,101 +63,42 @@ export const ArgosData = () => {
   const [clearProgress, setClearProgress] = useState<string>('');
   const [clearScope, setClearScope] = useState<'all' | 'argos_positions' | 'positions'>('all');
 
-  // Date Range Filter State
+  // Advanced Filter State: defaults to Last 24h; draftFilter changes do NOT fetch until Apply is clicked
   const [isFilterOpen, setFilterOpen] = useState(false);
-  const [historyPreset, setHistoryPreset] = useState('latest');
-  const [historyMode, setHistoryMode] = useState<'preset' | 'custom'>('preset');
-  const [selectedTransmitterIds, setSelectedTransmitterIds] = useState<string[]>([]);
-  const [locationAccuracy, setLocationAccuracy] = useState('All');
-  const [filterLocationType, setFilterLocationType] = useState('All');
+  const [appliedFilter, setAppliedFilter] = useState<DatabaseAdvancedFilter>(() => getDefaultDatabaseFilter());
+  const [draftFilter, setDraftFilter] = useState<DatabaseAdvancedFilter>(() => getDefaultDatabaseFilter());
   const [deviceSearchQuery, setDeviceSearchQuery] = useState('');
-  const [customDates, setCustomDates] = useState({ 
-    start: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString().split('T')[0], 
-    end: new Date().toISOString().split('T')[0] 
-  });
 
-  // Load data from Firebase
+  const activeWindowInfo = resolveDatabaseWindow(appliedFilter);
+  const isDefault24h = isDefaultDatabaseFilter(appliedFilter);
+
+  // Merge available transmitter IDs from loaded store transmitters immediately (no full DB scan)
+  useEffect(() => {
+    const fromStore = (storeTransmitters || [])
+      .map((t: any) => normalizePttId(String(t.platform_id || t.id || '')))
+      .filter(Boolean);
+    if (fromStore.length > 0) {
+      setAvailablePlatforms((prev) => Array.from(new Set([...prev, ...fromStore])).sort());
+    }
+  }, [storeTransmitters]);
+
+  // Load bounded data from Firebase (defaults to Last 24h or exact user-applied Advanced Filters)
   const loadData = useCallback(async () => {
     setIsLoading(true);
     try {
-      let data: any[] = [];
-      let sDate: Date | undefined;
-      let eDate: Date | undefined;
+      const windowBounds = resolveDatabaseWindow(appliedFilter);
+      let data = await loadDatabaseManagerRecords({
+        collectionMode,
+        latestOnly: windowBounds.latestOnly,
+        startDate: windowBounds.startDate,
+        endDate: windowBounds.endDate,
+        transmitterIds: appliedFilter.selectedTransmitterIds,
+      });
 
-      if (historyMode === 'preset' && historyPreset === 'latest') {
-        if (selectedTransmitterIds.length === 0) {
-          // Bounded fast query: retrieve latest 150 documents directly in 1-2 queries instead of 400-800 queries!
-          const { collection, query, orderBy, limit, getDocs } = await import('firebase/firestore');
-          const { db } = await import('../firebase');
-          if (collectionMode === 'argos_positions') {
-            const snap = await getDocs(query(collection(db, 'argos_positions'), orderBy('timestamp', 'desc'), limit(150)));
-            data = snap.docs.map(d => ({ id: d.id, _collection: 'argos_positions', ...d.data() }));
-          } else if (collectionMode === 'positions') {
-            const snap = await getDocs(query(collection(db, 'positions'), orderBy('timestamp', 'desc'), limit(150)));
-            data = snap.docs.map(d => ({ id: d.id, _collection: 'positions', ...d.data() }));
-          } else {
-            const [argosSnap, posSnap] = await Promise.all([
-              getDocs(query(collection(db, 'argos_positions'), orderBy('timestamp', 'desc'), limit(100))),
-              getDocs(query(collection(db, 'positions'), orderBy('timestamp', 'desc'), limit(100)))
-            ]);
-            data = [
-              ...argosSnap.docs.map(d => ({ id: d.id, _collection: 'argos_positions', ...d.data() })),
-              ...posSnap.docs.map(d => ({ id: d.id, _collection: 'positions', ...d.data() }))
-            ];
-          }
-        } else {
-          const tIds = selectedTransmitterIds;
-          if (collectionMode === 'argos_positions') {
-            const { loadLatestArgosPositionsPerTransmitter } = await import('../services/firestoreService');
-            const latestArgos = await loadLatestArgosPositionsPerTransmitter(tIds);
-            data = latestArgos.map(d => ({ _collection: 'argos_positions', ...d }));
-          } else if (collectionMode === 'positions') {
-            const { loadLatestPositionsPerTransmitter } = await import('../services/firestoreService');
-            const latestPos = await loadLatestPositionsPerTransmitter(tIds);
-            data = latestPos.map(d => ({ _collection: 'positions', ...d }));
-          } else {
-            const { loadLatestArgosPositionsPerTransmitter, loadLatestPositionsPerTransmitter } = await import('../services/firestoreService');
-            const [argos, pos] = await Promise.all([
-              loadLatestArgosPositionsPerTransmitter(tIds),
-              loadLatestPositionsPerTransmitter(tIds)
-            ]);
-            data = [
-              ...argos.map(d => ({ _collection: 'argos_positions', ...d })), 
-              ...pos.map(d => ({ _collection: 'positions', ...d }))
-            ];
-          }
-        }
-      } else {
-        if (historyMode === 'preset') {
-          if (historyPreset === '24h') {
-            sDate = new Date(Date.now() - 24 * 60 * 60 * 1000);
-          } else if (historyPreset === '7d') {
-            sDate = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-          } else if (historyPreset === '30d') {
-            sDate = new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
-          } else if (historyPreset === '1y') {
-            sDate = new Date(Date.now() - 365 * 24 * 60 * 60 * 1000);
-          }
-          eDate = new Date();
-        } else if (historyMode === 'custom' && customDates.start && customDates.end) {
-          sDate = new Date(customDates.start);
-          eDate = new Date(customDates.end);
-          eDate.setHours(23, 59, 59);
-        }
-
-        if (collectionMode === 'argos_positions') {
-          data = await loadAllArgosPositions(sDate, eDate);
-        } else if (collectionMode === 'positions') {
-          data = await loadAllPositions(sDate, eDate);
-        } else {
-          const [argos, pos] = await Promise.all([loadAllArgosPositions(sDate, eDate), loadAllPositions(sDate, eDate)]);
-          data = [...argos, ...pos];
-        }
-      }
-
-      // Apply Filter Modal client-side filtering
-      if (selectedTransmitterIds.length > 0) {
-        data = data.filter(d => selectedTransmitterIds.includes(String(d.platformId || d.transmitter_id || '')));
+      // Defensive client-side platform filter in case mixed numeric/string IDs returned
+      if (appliedFilter.selectedTransmitterIds.length > 0) {
+        const idSet = new Set(appliedFilter.selectedTransmitterIds.map((id) => normalizePttId(id)));
+        data = data.filter((d) => idSet.has(normalizePttId(String(d.platformId || d.transmitter_id || ''))));
       }
 
       // Build canonical fixes using positionsEngine
@@ -217,13 +170,7 @@ export const ArgosData = () => {
       });
 
       const { fixes: canonicalFixes } = buildFixes(rawFixes);
-
-      let targetFixes = canonicalFixes;
-      if (filterLocationType === 'GPS') {
-        targetFixes = targetFixes.filter(f => f.type === 'GPS');
-      } else if (filterLocationType === 'Doppler') {
-        targetFixes = targetFixes.filter(f => f.type === 'DOPPLER');
-      }
+      const targetFixes = filterDatabaseRecords(canonicalFixes, appliedFilter, windowBounds);
 
       const enriched = targetFixes.map((fix: Fix) => {
         const locDateIso = new Date(fix.t).toISOString();
@@ -294,12 +241,16 @@ export const ArgosData = () => {
     } finally {
       setIsLoading(false);
     }
-  }, [collectionMode, historyMode, historyPreset, customDates, selectedTransmitterIds, filterLocationType]);
+  }, [collectionMode, appliedFilter]);
 
-  // Load on mount and when collection changes
+  // Load bounded window on mount & when appliedFilter or collectionMode changes
   useEffect(() => {
     loadData();
-    getArgosTransmitterIds().then(ids => setAvailablePlatforms(ids));
+    getArgosTransmitterIds().then((ids) => {
+      if (ids.length > 0) {
+        setAvailablePlatforms((prev) => Array.from(new Set([...prev, ...ids])).sort());
+      }
+    });
   }, [loadData]);
 
   useEffect(() => {
@@ -422,7 +373,11 @@ export const ArgosData = () => {
 
   const handleRefresh = async () => {
     await loadData();
-    getArgosTransmitterIds().then(ids => setAvailablePlatforms(ids));
+    getArgosTransmitterIds().then((ids) => {
+      if (ids.length > 0) {
+        setAvailablePlatforms((prev) => Array.from(new Set([...prev, ...ids])).sort());
+      }
+    });
   };
 
   const handleExport = () => {
@@ -482,7 +437,11 @@ export const ArgosData = () => {
 
       setIsClearModalOpen(false);
       await loadData();
-      getArgosTransmitterIds().then(ids => setAvailablePlatforms(ids));
+      getArgosTransmitterIds().then((ids) => {
+        if (ids.length > 0) {
+          setAvailablePlatforms((prev) => Array.from(new Set([...prev, ...ids])).sort());
+        }
+      });
 
       const totalDeleted = result.argosDeleted + result.positionsDeleted;
       alert(`Success: Cleared ${totalDeleted} tracking records and reset tracking coordinates on transmitters.\n\nTransmitters and Birds registry remains safe.`);
@@ -687,7 +646,7 @@ export const ArgosData = () => {
         <div>
           <h2 className="text-2xl font-bold text-gray-900 dark:text-white">Database Manager</h2>
           <p className="text-gray-500 dark:text-gray-400 text-sm mt-1">
-             Firebase • {allData.length.toLocaleString()} records loaded
+             Firebase • {allData.length.toLocaleString()} records loaded • <span className="font-semibold text-brand-700 dark:text-brand-300">{activeWindowInfo.label}</span>
              {collectionMode === 'all' ? ' (argos_positions + positions)' : ` (${collectionMode})`}
           </p>
         </div>
@@ -730,14 +689,39 @@ export const ArgosData = () => {
                </div>
 
                {/* Advanced Filters Button */}
-               <div className="relative">
+               <div className="relative flex items-center gap-2">
                  <button 
-                   onClick={() => setFilterOpen(!isFilterOpen)}
-                   className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors shadow-sm ${isFilterOpen ? 'bg-brand-50 text-brand-700 dark:bg-brand-900/50 dark:text-brand-400' : 'bg-slate-800 text-white hover:bg-slate-700'}`}
+                   onClick={() => {
+                     setDraftFilter(appliedFilter);
+                     setFilterOpen(!isFilterOpen);
+                   }}
+                   className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors shadow-sm ${
+                     isFilterOpen || !isDefault24h
+                       ? 'bg-brand-600 text-white hover:bg-brand-700'
+                       : 'bg-slate-800 text-white hover:bg-slate-700'
+                   }`}
                  >
                    <Filter size={16} />
                    Advanced Filters
+                   {!isDefault24h && (
+                     <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-white/20">
+                       Custom
+                     </span>
+                   )}
                  </button>
+                 {!isDefault24h && (
+                   <button
+                     onClick={() => {
+                       const def = getDefaultDatabaseFilter();
+                       setDraftFilter(def);
+                       setAppliedFilter(def);
+                     }}
+                     className="px-2.5 py-2 rounded-lg text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200 hover:bg-amber-100 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-700"
+                     title="Reset back to default Last 24h view"
+                   >
+                     Last 24h
+                   </button>
+                 )}
                </div>
 
                {/* Search */}
@@ -826,11 +810,28 @@ export const ArgosData = () => {
             )}
           </div>
 
-          {/* Active filter count */}
-          {(Object.values(filters).some(v => v) || searchQuery || '') && (
-            <div className="flex items-center gap-2 text-xs text-brand-600 dark:text-brand-400">
+          {/* Active filter summary */}
+          {(Object.values(filters).some(v => v) || searchQuery || !isDefault24h || appliedFilter.selectedTransmitterIds.length > 0) && (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-brand-600 dark:text-brand-400">
               <Filter size={12} />
-              <span className="font-medium">{totalRecords.toLocaleString()} of {allData.length.toLocaleString()} records match your filters</span>
+              <span className="font-medium">
+                {totalRecords.toLocaleString()} of {allData.length.toLocaleString()} records ({activeWindowInfo.label})
+              </span>
+              {appliedFilter.selectedTransmitterIds.length > 0 && (
+                <span className="px-2 py-0.5 bg-sky-100 dark:bg-sky-900/40 text-sky-700 dark:text-sky-300 rounded font-semibold">
+                  IDs: {appliedFilter.selectedTransmitterIds.join(', ')}
+                </span>
+              )}
+              {appliedFilter.locationType !== 'All' && (
+                <span className="px-2 py-0.5 bg-purple-100 dark:bg-purple-900/40 text-purple-700 dark:text-purple-300 rounded font-semibold">
+                  Type: {appliedFilter.locationType}
+                </span>
+              )}
+              {appliedFilter.locationAccuracy !== 'All' && (
+                <span className="px-2 py-0.5 bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 rounded font-semibold">
+                  Accuracy: {appliedFilter.locationAccuracy === 'high' ? '< 250m' : '250m - 1500m'}
+                </span>
+              )}
               {selectedIds.size > 0 && (
                 <span className="ml-2 px-2 py-0.5 bg-brand-100 dark:bg-brand-900/30 rounded font-bold">
                   {selectedIds.size} selected
@@ -846,13 +847,40 @@ export const ArgosData = () => {
             {isLoading && allData.length === 0 ? (
               <div className="flex flex-col items-center justify-center h-full p-8 text-gray-400">
                 <Loader2 size={32} className="mb-2 animate-spin text-brand-500" />
-                <p>Loading complete database...</p>
-                <p className="text-xs mt-1">This may take a moment for large datasets.</p>
+                <p>Loading {activeWindowInfo.label} data...</p>
+                <p className="text-xs mt-1">
+                  {appliedFilter.selectedTransmitterIds.length > 0
+                    ? `Querying ${appliedFilter.selectedTransmitterIds.length} selected transmitter(s)...`
+                    : 'Fetching bounded records from Firebase.'}
+                </p>
               </div>
             ) : allData.length === 0 ? (
               <div className="flex flex-col items-center justify-center h-full p-8 text-gray-400">
                 <Database size={32} className="mb-2 opacity-50" />
-                <p>No records found.</p>
+                <p>No records found in {activeWindowInfo.label}.</p>
+                <div className="flex items-center gap-2 mt-3">
+                  <button
+                    onClick={() => {
+                      setDraftFilter(appliedFilter);
+                      setFilterOpen(true);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-slate-800 text-white text-xs font-semibold hover:bg-slate-700 flex items-center gap-1.5"
+                  >
+                    <Filter size={12} /> Customize Advanced Filters
+                  </button>
+                  {appliedFilter.historyMode === 'preset' && appliedFilter.historyPreset === '24h' && (
+                    <button
+                      onClick={() => {
+                        const next = { ...appliedFilter, historyPreset: '7d' as HistoryPreset };
+                        setDraftFilter(next);
+                        setAppliedFilter(next);
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-brand-50 text-brand-700 border border-brand-200 text-xs font-semibold hover:bg-brand-100"
+                    >
+                      Load Last 7d
+                    </button>
+                  )}
+                </div>
               </div>
             ) : (
               <table className="w-full text-left border-collapse">
@@ -1048,19 +1076,18 @@ export const ArgosData = () => {
                   </button>
               </div>
 
-              <div className="p-4 flex justify-end bg-white dark:bg-slate-900">
+              <div className="p-4 flex justify-between items-center bg-white dark:bg-slate-900 border-b border-gray-100 dark:border-slate-800">
+                  <span className="text-xs text-gray-500 dark:text-slate-400">
+                    Customize filters and click <strong>Apply</strong> to load matching records.
+                  </span>
                   <button 
                       onClick={() => {
-                          setHistoryMode('preset');
-                          setHistoryPreset('latest');
-                          setSelectedTransmitterIds([]);
-                          setFilterLocationType('All');
-                          setLocationAccuracy('All');
+                          setDraftFilter(getDefaultDatabaseFilter());
                           setDeviceSearchQuery('');
                       }}
                       className="text-xs font-semibold text-gray-500 hover:text-gray-700 dark:text-slate-300 dark:hover:text-white flex items-center gap-1.5 transition-colors"
                   >
-                      <RefreshCw size={12} /> Reset filters
+                      <RefreshCw size={12} /> Reset to Last 24h
                   </button>
               </div>
 
@@ -1073,32 +1100,39 @@ export const ArgosData = () => {
                       </label>
                       <div className="flex flex-col gap-3">
                           <select 
-                              value={historyMode === 'preset' ? historyPreset : 'custom'}
+                              value={draftFilter.historyMode === 'preset' ? draftFilter.historyPreset : 'custom'}
                               onChange={(e) => {
-                                  if (e.target.value === 'custom') setHistoryMode('custom');
-                                  else { setHistoryMode('preset'); setHistoryPreset(e.target.value); }
+                                  if (e.target.value === 'custom') {
+                                    setDraftFilter((prev) => ({ ...prev, historyMode: 'custom' }));
+                                  } else {
+                                    setDraftFilter((prev) => ({
+                                      ...prev,
+                                      historyMode: 'preset',
+                                      historyPreset: e.target.value as HistoryPreset,
+                                    }));
+                                  }
                               }}
                               className="w-full bg-white dark:bg-slate-900 border border-gray-300 dark:border-slate-600 text-gray-900 dark:text-slate-200 text-sm rounded-lg px-3 py-2.5 outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500"
                           >
+                              <option value="24h">Last 24h (Default)</option>
                               <option value="latest">Latest Only (1 position)</option>
-                              <option value="24h">Last 24h</option>
                               <option value="7d">Last 7d</option>
                               <option value="30d">Last 30d</option>
                               <option value="1y">Last 1y</option>
                               <option value="custom">Custom</option>
                           </select>
-                          {historyMode === 'custom' && (
+                          {draftFilter.historyMode === 'custom' && (
                               <div className="flex items-center gap-2 mt-2">
                                   <input 
                                       type="date" 
-                                      value={customDates.start}
-                                      onChange={e => setCustomDates(p => ({ ...p, start: e.target.value }))}
+                                      value={draftFilter.customDates.start}
+                                      onChange={e => setDraftFilter(p => ({ ...p, customDates: { ...p.customDates, start: e.target.value } }))}
                                       className="flex-1 bg-white dark:bg-slate-900 border border-gray-300 dark:border-slate-600 text-gray-900 dark:text-slate-200 text-sm rounded-lg px-3 py-2.5 outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500"
                                   />
                                   <input 
                                       type="date" 
-                                      value={customDates.end}
-                                      onChange={e => setCustomDates(p => ({ ...p, end: e.target.value }))}
+                                      value={draftFilter.customDates.end}
+                                      onChange={e => setDraftFilter(p => ({ ...p, customDates: { ...p.customDates, end: e.target.value } }))}
                                       className="flex-1 bg-white dark:bg-slate-900 border border-gray-300 dark:border-slate-600 text-gray-900 dark:text-slate-200 text-sm rounded-lg px-3 py-2.5 outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500"
                                   />
                               </div>
@@ -1108,10 +1142,21 @@ export const ArgosData = () => {
 
                   {/* Devices Filter */}
                   <div className="bg-gray-50 dark:bg-slate-800 rounded-lg p-4 border border-gray-200 dark:border-slate-700/50">
-                      <label className="text-sm font-semibold text-gray-900 dark:text-slate-200 mb-3 flex items-center gap-2">
-                          <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
-                          Devices
-                      </label>
+                      <div className="flex items-center justify-between mb-3">
+                        <label className="text-sm font-semibold text-gray-900 dark:text-slate-200 flex items-center gap-2">
+                            <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 10V3L4 14h7v7l9-11h-7z"></path></svg>
+                            Devices ({draftFilter.selectedTransmitterIds.length > 0 ? `${draftFilter.selectedTransmitterIds.length} selected` : 'All'})
+                        </label>
+                        {draftFilter.selectedTransmitterIds.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setDraftFilter(p => ({ ...p, selectedTransmitterIds: [] }))}
+                            className="text-xs font-semibold text-red-500 hover:text-red-600"
+                          >
+                            Clear IDs
+                          </button>
+                        )}
+                      </div>
                       <div className="flex bg-gray-200 dark:bg-slate-900 p-1 rounded-lg mb-4">
                           <button className="flex-1 py-1.5 px-3 rounded-md bg-white dark:bg-emerald-400 text-gray-900 text-xs font-bold shadow-sm flex items-center justify-center gap-1.5">
                               <div className="w-1.5 h-1.5 rounded-full bg-brand-500 dark:bg-slate-900"></div>
@@ -1123,31 +1168,56 @@ export const ArgosData = () => {
                           </button>
                       </div>
                       <div>
-                          <label className="text-xs font-medium text-gray-500 dark:text-slate-400 mb-1 block">Choose devices</label>
-                          <div className="relative">
-                              <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 dark:text-slate-400" />
-                              <input 
-                                  type="text"
-                                  placeholder="Search or copy and paste a list of device IDs"
-                                  value={deviceSearchQuery}
-                                  onChange={e => setDeviceSearchQuery(e.target.value)}
-                                  className="w-full bg-white dark:bg-slate-900 border border-gray-300 dark:border-slate-600 text-gray-900 dark:text-slate-200 text-sm rounded-lg pl-9 pr-3 py-2.5 outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500"
-                              />
+                          <label className="text-xs font-medium text-gray-500 dark:text-slate-400 mb-1 block">Search or paste comma/space-separated IDs</label>
+                          <div className="flex gap-1.5">
+                              <div className="relative flex-1">
+                                <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 dark:text-slate-400" />
+                                <input 
+                                    type="text"
+                                    placeholder="e.g. 43574, 284108"
+                                    value={deviceSearchQuery}
+                                    onChange={e => setDeviceSearchQuery(e.target.value)}
+                                    className="w-full bg-white dark:bg-slate-900 border border-gray-300 dark:border-slate-600 text-gray-900 dark:text-slate-200 text-sm rounded-lg pl-9 pr-3 py-2 outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500"
+                                />
+                              </div>
+                              {parseDeviceIdsInput(deviceSearchQuery).length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const pasted = parseDeviceIdsInput(deviceSearchQuery);
+                                    setDraftFilter((p) => ({
+                                      ...p,
+                                      selectedTransmitterIds: Array.from(new Set([...p.selectedTransmitterIds, ...pasted])),
+                                    }));
+                                  }}
+                                  className="px-2.5 py-2 rounded-lg bg-brand-600 text-white text-xs font-bold hover:bg-brand-700 shrink-0"
+                                >
+                                  + Select
+                                </button>
+                              )}
                           </div>
                           
                           <div className="mt-3 max-h-32 overflow-y-auto space-y-1">
                               {availablePlatforms
-                                  .filter(id => id.toLowerCase().includes(deviceSearchQuery.toLowerCase()))
-                                  .map(id => (
-                                  <div 
-                                      key={id}
-                                      onClick={() => setSelectedTransmitterIds(prev => prev.includes(id) ? prev.filter(p => p !== id) : [...prev, id])}
-                                      className={`px-3 py-2 rounded-lg text-sm cursor-pointer flex items-center justify-between transition-colors ${selectedTransmitterIds.includes(id) ? 'bg-brand-50 dark:bg-emerald-400/10 text-brand-700 dark:text-emerald-400 border border-brand-200 dark:border-emerald-400/20' : 'text-gray-700 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-700'}`}
-                                  >
-                                      {id}
-                                      {selectedTransmitterIds.includes(id) && <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 13l4 4L19 7"></path></svg>}
-                                  </div>
-                              ))}
+                                  .filter(id => !deviceSearchQuery.trim() || id.toLowerCase().includes(deviceSearchQuery.trim().toLowerCase()))
+                                  .map(id => {
+                                    const checked = draftFilter.selectedTransmitterIds.includes(id);
+                                    return (
+                                      <div 
+                                          key={id}
+                                          onClick={() => setDraftFilter(prev => ({
+                                            ...prev,
+                                            selectedTransmitterIds: checked
+                                              ? prev.selectedTransmitterIds.filter(p => p !== id)
+                                              : [...prev.selectedTransmitterIds, id],
+                                          }))}
+                                          className={`px-3 py-2 rounded-lg text-sm cursor-pointer flex items-center justify-between transition-colors ${checked ? 'bg-brand-50 dark:bg-emerald-400/10 text-brand-700 dark:text-emerald-400 border border-brand-200 dark:border-emerald-400/20' : 'text-gray-700 dark:text-slate-300 hover:bg-gray-100 dark:hover:bg-slate-700'}`}
+                                      >
+                                          {id}
+                                          {checked && <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M5 13l4 4L19 7"></path></svg>}
+                                      </div>
+                                    );
+                                  })}
                           </div>
                       </div>
                   </div>
@@ -1162,8 +1232,8 @@ export const ArgosData = () => {
                           <div>
                               <label className="text-xs font-medium text-gray-500 dark:text-slate-400 mb-1 block">Location Type</label>
                               <select 
-                                  value={filterLocationType}
-                                  onChange={e => setFilterLocationType(e.target.value)}
+                                  value={draftFilter.locationType}
+                                  onChange={e => setDraftFilter(p => ({ ...p, locationType: e.target.value as LocationTypeFilter }))}
                                   className="w-full bg-white dark:bg-slate-900 border border-gray-300 dark:border-slate-600 text-gray-900 dark:text-slate-200 text-sm rounded-lg px-3 py-2.5 outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500"
                               >
                                   <option value="All">Select... (All)</option>
@@ -1174,8 +1244,8 @@ export const ArgosData = () => {
                           <div>
                               <label className="text-xs font-medium text-gray-500 dark:text-slate-400 mb-1 block">Error radius (for Doppler positions only)</label>
                               <select 
-                                  value={locationAccuracy}
-                                  onChange={e => setLocationAccuracy(e.target.value)}
+                                  value={draftFilter.locationAccuracy}
+                                  onChange={e => setDraftFilter(p => ({ ...p, locationAccuracy: e.target.value as LocationAccuracyFilter }))}
                                   className="w-full bg-white dark:bg-slate-900 border border-gray-300 dark:border-slate-600 text-gray-900 dark:text-slate-200 text-sm rounded-lg px-3 py-2.5 outline-none focus:border-brand-500 focus:ring-1 focus:ring-brand-500"
                               >
                                   <option value="All">All</option>
@@ -1197,7 +1267,7 @@ export const ArgosData = () => {
                   </button>
                   <button 
                       onClick={() => {
-                          loadData();
+                          setAppliedFilter(draftFilter);
                           setFilterOpen(false);
                       }}
                       className="px-5 py-2 rounded-lg text-sm font-bold bg-brand-600 text-white dark:bg-emerald-400 dark:text-slate-900 hover:bg-brand-700 dark:hover:bg-emerald-300 transition-colors shadow-lg shadow-brand-500/20 dark:shadow-emerald-400/20"

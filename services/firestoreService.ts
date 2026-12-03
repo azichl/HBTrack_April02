@@ -847,25 +847,12 @@ export const loadAllPositions = async (startDate?: Date, endDate?: Date): Promis
 
 export const getArgosTransmitterIds = async (): Promise<string[]> => {
   try {
-    const [snapTx, snapArgos, snapPos] = await Promise.all([
-      getDocs(collection(db, 'transmitters')),
-      getDocs(collection(db, 'argos_positions')),
-      getDocs(collection(db, 'positions'))
-    ]);
+    // Only read the compact transmitters metadata collection — never full-scan 20k+ position documents!
+    const snapTx = await getDocs(collection(db, 'transmitters'));
     const ids = new Set<string>();
     snapTx.forEach(doc => {
       const data = doc.data();
       const pid = data.platform_id || data.id;
-      if (pid) ids.add(String(pid).replace(/^trans-/, '').trim());
-    });
-    snapArgos.forEach(doc => {
-      const data = doc.data();
-      const pid = data.platformId || data.platform_id || data.transmitter_id;
-      if (pid) ids.add(String(pid).replace(/^trans-/, '').trim());
-    });
-    snapPos.forEach(doc => {
-      const data = doc.data();
-      const pid = data.transmitter_id;
       if (pid) ids.add(String(pid).replace(/^trans-/, '').trim());
     });
     return Array.from(ids).filter(Boolean).sort();
@@ -873,6 +860,191 @@ export const getArgosTransmitterIds = async (): Promise<string[]> => {
     console.error('[Firestore] Error getting transmitter IDs:', error);
     return [];
   }
+};
+
+export interface DatabaseManagerQueryOptions {
+  collectionMode: 'argos_positions' | 'positions' | 'all';
+  latestOnly?: boolean;
+  startDate?: Date;
+  endDate?: Date;
+  transmitterIds?: string[];
+  maxDocsPerCollection?: number;
+}
+
+/**
+ * Bounded loader exclusively for Database Manager:
+ * - Never full-scans entire argos_positions/positions collections on mount.
+ * - Never double-queries argos_positions when collectionMode === 'all'.
+ * - Uses per-transmitter indexed queries when specific PTT IDs are requested.
+ */
+export const loadDatabaseManagerRecords = async (
+  opts: DatabaseManagerQueryOptions
+): Promise<any[]> => {
+  const {
+    collectionMode,
+    latestOnly = false,
+    startDate,
+    endDate,
+    transmitterIds = [],
+    maxDocsPerCollection = 2500,
+  } = opts;
+
+  const cleanIds = Array.from(
+    new Set(transmitterIds.map((id) => normalizePttId(String(id))).filter(Boolean))
+  );
+
+  if (latestOnly) {
+    if (cleanIds.length === 0) {
+      const lim = collectionMode === 'all' ? 100 : 150;
+      const tasks: Promise<any[]>[] = [];
+      if (collectionMode === 'argos_positions' || collectionMode === 'all') {
+        tasks.push(
+          getDocs(query(collection(db, 'argos_positions'), orderBy('timestamp', 'desc'), limit(lim)))
+            .then((snap) => snap.docs.map((d) => ({ id: d.id, _collection: 'argos_positions', ...(d.data() as any) })))
+            .catch(() => [])
+        );
+      }
+      if (collectionMode === 'positions' || collectionMode === 'all') {
+        tasks.push(
+          getDocs(query(collection(db, 'positions'), orderBy('timestamp', 'desc'), limit(lim)))
+            .then((snap) => snap.docs.map((d) => ({ id: d.id, _collection: 'positions', ...(d.data() as any) })))
+            .catch(() => [])
+        );
+      }
+      const chunks = await Promise.all(tasks);
+      return chunks.flat();
+    }
+
+    const tasks: Promise<any[]>[] = [];
+    if (collectionMode === 'argos_positions' || collectionMode === 'all') {
+      tasks.push(
+        loadLatestArgosPositionsPerTransmitter(cleanIds).then((rows) =>
+          rows.map((d) => ({ _collection: 'argos_positions', ...d }))
+        )
+      );
+    }
+    if (collectionMode === 'positions' || collectionMode === 'all') {
+      tasks.push(
+        loadLatestPositionsPerTransmitter(cleanIds).then((rows) =>
+          rows.map((d) => ({ _collection: 'positions', ...d }))
+        )
+      );
+    }
+    const chunks = await Promise.all(tasks);
+    return chunks.flat();
+  }
+
+  const resolvedStart = startDate || new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const resolvedEnd = endDate || new Date();
+  const sIso = resolvedStart.toISOString();
+  const eIso = resolvedEnd.toISOString();
+
+  // Specific transmitter IDs selected: query ONLY those transmitters in the window
+  if (cleanIds.length > 0) {
+    const startMs = resolvedStart.getTime();
+    const endMs = resolvedEnd.getTime();
+    const sBufIso = new Date(startMs - 24 * 3600 * 1000).toISOString();
+    const eBufIso = new Date(endMs + 24 * 3600 * 1000).toISOString();
+
+    const queryPerId = async (col: 'argos_positions' | 'positions', field: 'platformId' | 'transmitter_id', val: string | number) => {
+      try {
+        return await getDocs(
+          query(
+            collection(db, col),
+            where(field, '==', val),
+            where('timestamp', '>=', sBufIso),
+            where('timestamp', '<=', eBufIso),
+            orderBy('timestamp', 'desc'),
+            limit(maxDocsPerCollection)
+          )
+        );
+      } catch {
+        return await getDocs(
+          query(collection(db, col), where(field, '==', val), limit(maxDocsPerCollection))
+        ).catch(() => null);
+      }
+    };
+
+    const promises: Promise<any[]>[] = [];
+    for (const pid of cleanIds) {
+      const idNum = Number(pid);
+      const hasNumericVariant = !isNaN(idNum) && String(idNum) !== pid;
+
+      if (collectionMode === 'argos_positions' || collectionMode === 'all') {
+        promises.push(
+          queryPerId('argos_positions', 'platformId', pid).then((snap) =>
+            snap ? snap.docs.map((d) => ({ id: d.id, _collection: 'argos_positions', ...(d.data() as any) })) : []
+          )
+        );
+        if (hasNumericVariant) {
+          promises.push(
+            queryPerId('argos_positions', 'platformId', idNum).then((snap) =>
+              snap ? snap.docs.map((d) => ({ id: d.id, _collection: 'argos_positions', ...(d.data() as any) })) : []
+            )
+          );
+        }
+      }
+
+      if (collectionMode === 'positions' || collectionMode === 'all') {
+        promises.push(
+          queryPerId('positions', 'transmitter_id', pid).then((snap) =>
+            snap ? snap.docs.map((d) => ({ id: d.id, _collection: 'positions', ...(d.data() as any) })) : []
+          )
+        );
+        if (hasNumericVariant) {
+          promises.push(
+            queryPerId('positions', 'transmitter_id', idNum).then((snap) =>
+              snap ? snap.docs.map((d) => ({ id: d.id, _collection: 'positions', ...(d.data() as any) })) : []
+            )
+          );
+        }
+      }
+    }
+
+    const rawChunks = (await Promise.all(promises)).flat();
+    // Deduplicate by (collection + docId)
+    const deduped = new Map<string, any>();
+    for (const row of rawChunks) {
+      deduped.set(`${row._collection}:${row.id}`, row);
+    }
+    return Array.from(deduped.values());
+  }
+
+  // Fleet-wide bounded time window (e.g. Last 24h)
+  const tasks: Promise<any[]>[] = [];
+  if (collectionMode === 'argos_positions' || collectionMode === 'all') {
+    tasks.push(
+      getDocs(
+        query(
+          collection(db, 'argos_positions'),
+          where('timestamp', '>=', sIso),
+          where('timestamp', '<=', eIso),
+          orderBy('timestamp', 'desc'),
+          limit(maxDocsPerCollection)
+        )
+      )
+        .then((snap) => snap.docs.map((d) => ({ id: d.id, _collection: 'argos_positions', ...(d.data() as any) })))
+        .catch(() => [])
+    );
+  }
+  if (collectionMode === 'positions' || collectionMode === 'all') {
+    tasks.push(
+      getDocs(
+        query(
+          collection(db, 'positions'),
+          where('timestamp', '>=', sIso),
+          where('timestamp', '<=', eIso),
+          orderBy('timestamp', 'desc'),
+          limit(maxDocsPerCollection)
+        )
+      )
+        .then((snap) => snap.docs.map((d) => ({ id: d.id, _collection: 'positions', ...(d.data() as any) })))
+        .catch(() => [])
+    );
+  }
+
+  const results = await Promise.all(tasks);
+  return results.flat();
 };
 
 /**
