@@ -214,19 +214,63 @@ export function evaluateTransmitterStatus(
   return { status: 'Active', isNesting: false };
 }
 
+export type LiveMapStatusKey = 'active' | 'mortality' | 'inactive' | 'static' | 'dead';
+
+export const ALL_LIVE_MAP_STATUSES: LiveMapStatusKey[] = [
+  'active',
+  'mortality',
+  'inactive',
+  'static',
+  'dead',
+];
+
+function matchesSingleStatus(
+  status: string,
+  isStatic: boolean,
+  key: string
+): boolean {
+  if (key === 'active') return status === 'Active' || status === 'active';
+  if (key === 'inactive') return status === 'Inactive' || status === 'inactive';
+  if (key === 'mortality') return status === 'Potential Mortality';
+  if (key === 'static') return isStatic;
+  if (key === 'dead') return status === 'Dead' || status === 'dead';
+  return false;
+}
+
 /**
  * Shared visibility filter for Live Map.
- * Matches status filters without copy-pasting across views.
+ * Supports single status string ('all' | key) OR an array of checked LiveMapStatusKey values
+ * (empty array = Hide All).
  */
 export function isVisibleOnLiveMap(
   transmitter: Transmitter, 
-  selectedStatus: string = 'active',
+  selectedStatus: string | string[] = 'active',
   hasFixInCurrentMonth: boolean = true
 ): boolean {
   const status = transmitter.derived_status || transmitter.status || 'Active';
   const isStatic = status === 'Static test' || status === 'Static Test' || status === 'static';
   if (isStatic && !hasFixInCurrentMonth) {
     return false;
+  }
+
+  if (Array.isArray(selectedStatus)) {
+    if (selectedStatus.length === 0) return false;
+    const isAllSelected =
+      selectedStatus.includes('all') ||
+      ALL_LIVE_MAP_STATUSES.every((k) => selectedStatus.includes(k));
+    if (isAllSelected) {
+      if (status === 'Inactive' || status === 'inactive') {
+        if (transmitter.inactive_since) {
+          const inactiveTime = new Date(transmitter.inactive_since).getTime();
+          const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+          if (!isNaN(inactiveTime) && (Date.now() - inactiveTime) > thirtyDaysMs) {
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    return selectedStatus.some((key) => matchesSingleStatus(status, isStatic, key));
   }
 
   if (selectedStatus === 'all') {
@@ -242,11 +286,9 @@ export function isVisibleOnLiveMap(
     return true;
   }
 
-  if (selectedStatus === 'active') return status === 'Active' || status === 'active';
-  if (selectedStatus === 'inactive') return status === 'Inactive' || status === 'inactive';
-  if (selectedStatus === 'mortality') return status === 'Potential Mortality';
-  if (selectedStatus === 'static') return isStatic;
-  if (selectedStatus === 'dead') return status === 'Dead' || status === 'dead';
+  if (['active', 'inactive', 'mortality', 'static', 'dead'].includes(selectedStatus)) {
+    return matchesSingleStatus(status, isStatic, selectedStatus);
+  }
   return true;
 }
 

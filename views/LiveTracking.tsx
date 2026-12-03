@@ -10,7 +10,7 @@ import { FIXED_FIELD_CAMPS } from '../constants';
 import { formatDateTime, formatUtcDateTime, formatBattery, getYearMonthKey, getCurrentYearMonthKey, safeParseTimestamp, classifyLocationType, isHighQualityFix, isValidCoordinate, findBirdForTransmitter, isBirdLinkedToTransmitter, parseReleaseDateMs } from '../utils/formatting';
 import { splitGroundSegments, reconstructTrackSegments } from '../utils/gpxParser';
 import { canonType, mapLayers, haversineKm, type TypeFilter, type Fix } from '../utils/positionsEngine';
-import { isVisibleOnLiveMap } from '../utils/statusCalculator';
+import { ALL_LIVE_MAP_STATUSES, isVisibleOnLiveMap, type LiveMapStatusKey } from '../utils/statusCalculator';
 import { fetchLSTData } from '../utils/weatherService';
 import { getHistoricalPositions } from '../services/firestoreService';
 import { fetchAllLayers } from '../services/qgisLayerService';
@@ -1465,7 +1465,7 @@ const LiveTrackingInner = () => {
   const [showFieldCamps, setShowFieldCamps] = useState(true);
   const [showGarminTracks, setShowGarminTracks] = useState(true);
   const [showDegradedFixes, setShowDegradedFixes] = useState(false);
-  const [selectedStatus, setSelectedStatus] = useState<string>('all');
+  const [selectedStatus, setSelectedStatus] = useState<LiveMapStatusKey[]>([...ALL_LIVE_MAP_STATUSES]);
 
   // Measurement Tool State
   const [isMeasuring, setIsMeasuring] = useState(false);
@@ -4277,65 +4277,133 @@ const LiveTrackingInner = () => {
           </div>
         )}
 
-        {/* Status Filter Dropdown */}
-        <div className={`absolute ${isMobileScreen ? 'top-3 right-3' : 'top-4 right-3 sm:right-4'} z-[400]`}>
+        {/* Status Filter Dropdown (Multi-Select Checkbox + Display All / Hide All) */}
+        <div className={`absolute ${isMobileScreen ? 'top-3 right-3' : 'top-4 right-3 sm:right-4'} z-[600]`}>
              <div className="relative">
-                <button
-                    onClick={(e) => { e.stopPropagation(); closeAllDropdowns(); setStatusDropdownOpen(!statusDropdownOpen); }}
-                    className={`flex items-center justify-center bg-white rounded-xl shadow-md hover:bg-gray-50 border border-gray-200 transition-all ${
-                      isMobileScreen ? 'p-2.5' : 'gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-2'
-                    }`}
-                    title="Filter Transmitters by Status"
-                >
-                    <div className={`w-3 h-3 rounded-full flex-shrink-0 ${
-                        selectedStatus === 'active' ? 'bg-green-500' : 
-                        selectedStatus === 'inactive' ? 'bg-slate-900' : 
-                        selectedStatus === 'dead' ? 'bg-red-600' :
-                        selectedStatus === 'mortality' ? 'bg-[#FFAA33]' : 
-                        selectedStatus === 'static' ? 'bg-[#FFEA00]' : 'bg-gray-900'
-                    }`} />
-                    {!isMobileScreen && (
-                      <>
-                        <span className="text-xs sm:text-sm font-medium text-gray-700 max-w-[80px] xs:max-w-[110px] sm:max-w-none truncate">
-                            {selectedStatus === 'all' ? 'All Statuses' : 
-                             selectedStatus === 'mortality' ? 'Mortality' : 
-                             selectedStatus === 'static' ? 'Static test' : 
-                             selectedStatus === 'dead' ? 'Dead' :
-                             selectedStatus.charAt(0).toUpperCase() + selectedStatus.slice(1)}
-                        </span>
-                        <ChevronDown size={14} className="text-gray-400 flex-shrink-0" />
-                      </>
-                    )}
-                </button>
-                
-                {statusDropdownOpen && (
-                    <div 
-                        className="absolute top-full right-0 mt-2 w-48 bg-white rounded-xl shadow-xl border border-gray-100 overflow-hidden animate-in fade-in slide-in-from-top-2 z-[900]" 
-                        onClick={(e) => e.stopPropagation()}
-                        style={{ fontFamily: "'Sakkal Majalla', sans-serif" }}
-                    >
-                        {[
-                            { id: 'all', label: 'All Statuses', color: 'bg-gray-900' },
-                            { id: 'active', label: 'Active', color: 'bg-green-500' },
-                            { id: 'mortality', label: 'Potential Mortality', color: 'bg-[#FFAA33]' },
-                            { id: 'inactive', label: 'Inactive', color: 'bg-slate-900' },
-                            { id: 'static', label: 'Static test', color: 'bg-[#FFEA00]' },
-                            { id: 'dead', label: 'Dead', color: 'bg-red-600' }
-                        ].map(option => (
-                            <button
-                                key={option.id}
-                                onClick={() => {
-                                    setSelectedStatus(option.id);
-                                    setStatusDropdownOpen(false);
-                                }}
-                                className={`w-full text-left px-4 py-2.5 text-sm flex items-center gap-3 hover:bg-gray-50 ${selectedStatus === option.id ? 'bg-brand-50 text-brand-900 font-medium' : 'text-gray-600'}`}
-                            >
-                                <div className={`w-2 h-2 rounded-full ${option.color}`} />
-                                {option.label}
-                            </button>
-                        ))}
-                    </div>
-                )}
+                {(() => {
+                  const statusOptions: Array<{ id: LiveMapStatusKey; label: string; shortLabel: string; color: string }> = [
+                    { id: 'active', label: 'Active', shortLabel: 'Active', color: 'bg-green-500' },
+                    { id: 'mortality', label: 'Potential Mortality', shortLabel: 'Mortality', color: 'bg-[#FFAA33]' },
+                    { id: 'inactive', label: 'Inactive', shortLabel: 'Inactive', color: 'bg-slate-900' },
+                    { id: 'static', label: 'Static test', shortLabel: 'Static test', color: 'bg-[#FFEA00]' },
+                    { id: 'dead', label: 'Dead', shortLabel: 'Dead', color: 'bg-red-600' },
+                  ];
+                  const isAll = selectedStatus.length === statusOptions.length;
+                  const isNone = selectedStatus.length === 0;
+                  const activeOptions = statusOptions.filter((o) => selectedStatus.includes(o.id));
+                  const triggerLabel = isAll
+                    ? 'All Statuses'
+                    : isNone
+                      ? 'Hide All (0)'
+                      : activeOptions.length === 1
+                        ? activeOptions[0].shortLabel
+                        : `${activeOptions.length} Statuses`;
+                  const triggerDotClass = isAll
+                    ? 'bg-gray-900'
+                    : isNone
+                      ? 'border-2 border-gray-400 bg-transparent'
+                      : activeOptions[0].color;
+
+                  const toggleStatus = (id: LiveMapStatusKey) => {
+                    setSelectedStatus((prev) =>
+                      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+                    );
+                  };
+
+                  return (
+                    <>
+                      <button
+                          onClick={(e) => { e.stopPropagation(); closeAllDropdowns(); setStatusDropdownOpen(!statusDropdownOpen); }}
+                          className={`flex items-center justify-center bg-white rounded-xl shadow-md hover:bg-gray-50 border border-gray-200 transition-all ${
+                            isMobileScreen ? 'p-2.5' : 'gap-1.5 sm:gap-2 px-2.5 sm:px-4 py-2'
+                          }`}
+                          title="Filter Transmitters by Status"
+                      >
+                          {activeOptions.length > 1 && !isAll ? (
+                            <div className="flex items-center -space-x-1 flex-shrink-0">
+                              {activeOptions.slice(0, 3).map((opt) => (
+                                <div key={opt.id} className={`w-2.5 h-2.5 rounded-full ring-1 ring-white ${opt.color}`} />
+                              ))}
+                            </div>
+                          ) : (
+                            <div className={`w-3 h-3 rounded-full flex-shrink-0 ${triggerDotClass}`} />
+                          )}
+                          {!isMobileScreen && (
+                            <>
+                              <span className="text-xs sm:text-sm font-medium text-gray-700 max-w-[95px] sm:max-w-none truncate">
+                                  {triggerLabel}
+                              </span>
+                              <ChevronDown size={14} className="text-gray-400 flex-shrink-0" />
+                            </>
+                          )}
+                      </button>
+
+                      {statusDropdownOpen && (
+                          <div 
+                              className="absolute top-full right-0 mt-2 w-60 bg-white rounded-xl shadow-2xl border border-gray-200 overflow-hidden animate-in fade-in slide-in-from-top-2 z-[950]" 
+                              onClick={(e) => e.stopPropagation()}
+                              style={{ fontFamily: "'Sakkal Majalla', sans-serif" }}
+                          >
+                              {/* Display All / Hide All quick bar */}
+                              <div className="px-3 py-2 bg-gray-50 border-b border-gray-100 flex items-center justify-between gap-1.5">
+                                  <button
+                                      type="button"
+                                      onClick={() => setSelectedStatus([...ALL_LIVE_MAP_STATUSES])}
+                                      className={`flex-1 py-1 px-2 rounded-lg text-xs font-bold transition-colors ${
+                                        isAll
+                                          ? 'bg-gray-900 text-white shadow-xs'
+                                          : 'bg-white text-gray-700 border border-gray-200 hover:bg-gray-100'
+                                      }`}
+                                  >
+                                      Display All
+                                  </button>
+                                  <button
+                                      type="button"
+                                      onClick={() => setSelectedStatus([])}
+                                      className={`flex-1 py-1 px-2 rounded-lg text-xs font-bold transition-colors ${
+                                        isNone
+                                          ? 'bg-red-600 text-white shadow-xs'
+                                          : 'bg-white text-gray-700 border border-gray-200 hover:bg-red-50 hover:text-red-700'
+                                      }`}
+                                  >
+                                      Hide All
+                                  </button>
+                              </div>
+
+                              {/* Per-Status Checkbox Items */}
+                              <div className="py-1">
+                                  {statusOptions.map((option) => {
+                                      const checked = selectedStatus.includes(option.id);
+                                      return (
+                                          <label
+                                              key={option.id}
+                                              onClick={(e) => {
+                                                e.preventDefault();
+                                                toggleStatus(option.id);
+                                              }}
+                                              className={`w-full px-3.5 py-2.5 text-sm flex items-center justify-between gap-2 cursor-pointer transition-colors hover:bg-gray-50 ${
+                                                checked ? 'bg-brand-50/40 text-gray-900 font-medium' : 'text-gray-500'
+                                              }`}
+                                          >
+                                              <span className="flex items-center gap-2.5 min-w-0">
+                                                  <input
+                                                      type="checkbox"
+                                                      checked={checked}
+                                                      onChange={() => {}}
+                                                      className="w-4 h-4 rounded border-gray-300 text-brand-600 focus:ring-brand-500 cursor-pointer accent-emerald-600"
+                                                  />
+                                                  <span className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${option.color}`} />
+                                                  <span className="truncate">{option.label}</span>
+                                              </span>
+                                          </label>
+                                      );
+                                  })}
+                              </div>
+                          </div>
+                      )}
+                    </>
+                  );
+                })()}
              </div>
         </div>
 
