@@ -72,4 +72,59 @@ describe('Country Silhouettes & Locator Mini-Map', () => {
     expect(result.countryNameAr).toBe('قطر');
     expect(result.svgPath).toBeTruthy();
   });
+
+  it('generates high-resolution accurate Natural Earth borders for Algeria and India', () => {
+    // Algeria (El Bnoud camp / PTT 242087)
+    const dz = buildCountrySvgData(0.35, 31.8, 140, 78, 5);
+    expect(dz.countryNameEn).toBe('Algeria');
+    expect(dz.countryNameAr).toBe('الجزائر');
+    expect(dz.svgPath).toBeTruthy();
+    const dzVertices = dz.svgPath.match(/L/g)?.length || 0;
+    expect(dzVertices).toBeGreaterThan(250); // 380+ Natural Earth 50m vertices instead of coarse grid blob
+    expect(dz.birdPoint.x).toBeGreaterThan(5);
+    expect(dz.birdPoint.x).toBeLessThan(135);
+    expect(dz.birdPoint.y).toBeGreaterThan(5);
+    expect(dz.birdPoint.y).toBeLessThan(73);
+
+    // India (Rajasthan & Ladakh)
+    const inRaj = buildCountrySvgData(71.0, 26.9, 140, 78, 5);
+    expect(inRaj.countryNameEn).toBe('India');
+    expect(inRaj.countryNameAr).toBe('الهند');
+    expect(inRaj.svgPath).toBeTruthy();
+    const inVertices = inRaj.svgPath.match(/L/g)?.length || 0;
+    expect(inVertices).toBeGreaterThan(1000); // Full Natural Earth 50m border
+    expect(inRaj.birdPoint.x).toBeGreaterThan(5);
+    expect(inRaj.birdPoint.x).toBeLessThan(135);
+    expect(inRaj.birdPoint.y).toBeGreaterThan(5);
+    expect(inRaj.birdPoint.y).toBeLessThan(73);
+
+    const inLadakh = buildCountrySvgData(77.5, 34.1, 140, 78, 5);
+    expect(inLadakh.countryNameEn).toBe('India');
+    expect(inLadakh.svgPath).toBeTruthy();
+  });
+
+  it('generates clean regional silhouettes for France, Uzbekistan, Pakistan, Saudi Arabia, and UAE', () => {
+    const fr = buildCountrySvgData(2.35, 48.85, 140, 78, 5);
+    expect(fr.countryNameEn).toBe('France');
+    expect(fr.svgPath).toBeTruthy();
+    // Metropolitan France + Corsica only (distant overseas Guiana excluded so bird sits inside frame)
+    expect(fr.birdPoint.x).toBeGreaterThan(20);
+    expect(fr.birdPoint.x).toBeLessThan(120);
+
+    const uz = buildCountrySvgData(66.43, 40.84, 140, 78, 5);
+    expect(uz.countryNameEn).toBe('Uzbekistan');
+    expect(uz.svgPath.length).toBeGreaterThan(500);
+
+    const pk = buildCountrySvgData(67.0, 25.4, 140, 78, 5);
+    expect(pk.countryNameEn).toBe('Pakistan');
+    expect(pk.svgPath.length).toBeGreaterThan(500);
+
+    const sa = buildCountrySvgData(46.7, 24.7, 140, 78, 5);
+    expect(sa.countryNameEn).toBe('Saudi Arabia');
+    expect(sa.svgPath.length).toBeGreaterThan(500);
+
+    const ae = buildCountrySvgData(54.3, 24.4, 140, 78, 5);
+    expect(ae.countryNameEn).toBe('United Arab Emirates');
+    expect(ae.svgPath.length).toBeGreaterThan(200);
+  });
 });

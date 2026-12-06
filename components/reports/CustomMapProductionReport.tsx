@@ -8344,6 +8344,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
                           <path
                             d={insetMapData.svgPath}
                             fill="#fdfbf7"
+                            fillRule="evenodd"
                             stroke="#881337"
                             strokeWidth="1.1"
                             strokeLinejoin="round"

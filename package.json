@@ -38,6 +38,8 @@
     "read-excel-file": "5.7.1",
     "recharts": "^3.4.1",
     "shpjs": "^6.2.0",
+    "topojson-client": "^3.1.0",
+    "world-atlas": "^2.0.2",
     "xlsx": "^0.18.5",
     "zod": "^4.6.7",
     "zustand": "^5.0.8"
@@ -49,6 +51,7 @@
     "@types/file-saver": "^2.0.7",
     "@types/node": "^22.14.0",
     "@types/shpjs": "^3.4.7",
+    "@types/topojson-client": "^3.1.5",
     "@vitejs/plugin-react": "^5.0.0",
     "jsdom": "^29.1.1",
     "typescript": "~5.8.2",
