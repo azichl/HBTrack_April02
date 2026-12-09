@@ -2,9 +2,10 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { MapContainer, TileLayer, Polyline, CircleMarker, Marker, useMap } from 'react-leaflet';
 import L from 'leaflet';
 import { Plus, Minus, Crosshair, Move, SlidersHorizontal, RotateCcw } from 'lucide-react';
-import { getProductionTileLayer } from '../../../components/reports/QGISMapProductionReport';
+import { getProductionTileLayer, formatDateDDMMYYYY } from '../../../components/reports/QGISMapProductionReport';
 import {
   buildTrackRenderModel,
+  filterFixes,
   type Fix,
   type PointType,
   type TrackSettings,
@@ -37,6 +38,7 @@ interface LastPositionInsetMapProps {
   arrowEnabled: boolean;
   arrowColor: string;
   arrowSize: number;
+  borderColor?: string;
   onChangePos: (pos: { x: number; y: number }) => void;
   onChangeSize: (size: { width: number; height: number }) => void;
   onChangeZoom: (zoom: number) => void;
@@ -47,6 +49,7 @@ interface LastPositionInsetMapProps {
   onChangeArrowEnabled: (enabled: boolean) => void;
   onChangeArrowColor: (color: string) => void;
   onChangeArrowSize: (size: number) => void;
+  onChangeBorderColor?: (color: string) => void;
   onChangeTrackType: (trackType: PointType) => void;
   language?: 'ar' | 'en';
 }
@@ -107,6 +110,7 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
   arrowEnabled,
   arrowColor,
   arrowSize,
+  borderColor = '#8b5e34',
   onChangePos,
   onChangeSize,
   onChangeZoom,
@@ -117,6 +121,7 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
   onChangeArrowEnabled,
   onChangeArrowColor,
   onChangeArrowSize,
+  onChangeBorderColor,
   onChangeTrackType,
   language = 'ar',
 }) => {
@@ -127,25 +132,43 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
   const resizeRef = useRef<{ startX: number; startY: number; initW: number; initH: number } | null>(null);
   const [arrowCoords, setArrowCoords] = useState<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
 
-  const center = useMemo<[number, number]>(() => [lat, lon], [lat, lon]);
-
   const trackModel = useMemo(
     () => buildTrackRenderModel(fixes, { ...trackSettings, type: trackType }),
     [fixes, trackSettings, trackType]
   );
 
+  // Resolve the latest position matching the active zoom-map filter (ALL / GPS / DOPPLER)
+  const latestFilteredFix = useMemo(() => {
+    const filtered = trackModel.filtered.length > 0
+      ? trackModel.filtered
+      : filterFixes(fixes, { ...trackSettings, type: trackType });
+    return filtered.length > 0 ? filtered[filtered.length - 1] : null;
+  }, [trackModel.filtered, fixes, trackSettings, trackType]);
+
+  const activeLat = latestFilteredFix ? latestFilteredFix.lat : lat;
+  const activeLon = latestFilteredFix ? latestFilteredFix.lon : lon;
+  const activeDateStr = useMemo(() => {
+    if (latestFilteredFix) {
+      const formatted = formatDateDDMMYYYY(latestFilteredFix.t);
+      if (formatted && formatted !== 'NA') return formatted;
+    }
+    return latestDateStr;
+  }, [latestFilteredFix, latestDateStr]);
+
+  const center = useMemo<[number, number]>(() => [activeLat, activeLon], [activeLat, activeLon]);
+
   // Compute default label coordinates slightly offset from the latest pin based on current zoom
   const effectiveIdLabelPos = useMemo<[number, number]>(() => {
     if (idLabelPos) return idLabelPos;
     const degOffset = 0.06 / Math.pow(2, Math.max(0, zoom - 10));
-    return [lat + degOffset * 0.28, lon - degOffset * 0.45];
-  }, [idLabelPos, lat, lon, zoom]);
+    return [activeLat + degOffset * 0.28, activeLon - degOffset * 0.45];
+  }, [idLabelPos, activeLat, activeLon, zoom]);
 
   const effectiveDateLabelPos = useMemo<[number, number]>(() => {
     if (dateLabelPos) return dateLabelPos;
     const degOffset = 0.06 / Math.pow(2, Math.max(0, zoom - 10));
-    return [lat - degOffset * 0.12, lon + degOffset * 0.48];
-  }, [dateLabelPos, lat, lon, zoom]);
+    return [activeLat - degOffset * 0.12, activeLon + degOffset * 0.48];
+  }, [dateLabelPos, activeLat, activeLon, zoom]);
 
   // Compute callout arrow from Latest Location on main map to nearest edge of inset window
   useEffect(() => {
@@ -156,7 +179,7 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
 
     const updateArrow = () => {
       try {
-        const pt = mainMapInstance.latLngToContainerPoint(L.latLng(lat, lon));
+        const pt = mainMapInstance.latLngToContainerPoint(L.latLng(activeLat, activeLon));
         const containerW = mapContainerRef.current?.clientWidth || 800;
         const containerH = mapContainerRef.current?.clientHeight || 465;
         const boxW = boxRef.current?.offsetWidth || size.width;
@@ -189,7 +212,7 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
       mainMapInstance.off('zoom', updateArrow);
       mainMapInstance.off('resize', updateArrow);
     };
-  }, [mainMapInstance, mapContainerRef, lat, lon, pos.x, pos.y, size.width, size.height]);
+  }, [mainMapInstance, mapContainerRef, activeLat, activeLon, pos.x, pos.y, size.width, size.height]);
 
   const handleDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest('button')) return;
@@ -280,11 +303,11 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
     const padH = Math.max(2, Math.round(4 * labelScale));
     return L.divIcon({
       className: 'bg-transparent',
-      html: `<div style="display:inline-block;transform:translate(-50%,-50%);cursor:grab;background:rgba(255,255,255,0.94);color:#1e3a8a;border:1px solid #93c5fd;border-radius:4px;padding:${padV}px ${padH}px;font-size:${fontSize}px;line-height:1.25;font-weight:700;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,0.24);">${latestDateStr}</div>`,
+      html: `<div style="display:inline-block;transform:translate(-50%,-50%);cursor:grab;background:rgba(255,255,255,0.94);color:#1e3a8a;border:1px solid #93c5fd;border-radius:4px;padding:${padV}px ${padH}px;font-size:${fontSize}px;line-height:1.25;font-weight:700;white-space:nowrap;box-shadow:0 1px 3px rgba(0,0,0,0.24);">${activeDateStr}</div>`,
       iconSize: [0, 0],
       iconAnchor: [0, 0],
     });
-  }, [latestDateStr, labelScale]);
+  }, [activeDateStr, labelScale]);
 
   return (
     <>
@@ -343,7 +366,7 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
           width: size.width,
           height: size.height,
           zIndex: 950,
-          border: '2.5px solid #8b5e34',
+          border: `2.5px solid ${borderColor}`,
           borderRadius: '3px',
         }}
         onClick={(e) => e.stopPropagation()}
@@ -484,6 +507,24 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
             </div>
 
             <div className="pt-1.5 border-t border-slate-700 space-y-1.5">
+              {onChangeBorderColor && (
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-slate-200">
+                    {language === 'en' ? 'Border Color' : 'لون الإطار'}
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-mono text-[9.5px] text-slate-400 uppercase">{borderColor}</span>
+                    <input
+                      type="color"
+                      value={borderColor}
+                      onChange={(e) => onChangeBorderColor(e.target.value)}
+                      className="w-6 h-4 rounded border border-slate-600 bg-transparent cursor-pointer"
+                      title={language === 'en' ? 'Zoom map border color' : 'لون إطار خريطة التكبير'}
+                    />
+                  </div>
+                </div>
+              )}
+
               <div className="flex items-center justify-between">
                 <label className="flex items-center gap-1.5 font-bold text-slate-200 cursor-pointer">
                   <input
@@ -632,7 +673,7 @@ export const LastPositionInsetMap: React.FC<LastPositionInsetMapProps> = ({
           />
 
           {/* Draggable Latest Date Label */}
-          {latestDateStr && (
+          {activeDateStr && (
             <Marker
               position={effectiveDateLabelPos}
               icon={dateLabelIcon}

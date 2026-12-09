@@ -1189,6 +1189,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
   const [insetArrowEnabled, setInsetArrowEnabled] = useState<boolean>(true);
   const [insetArrowColor, setInsetArrowColor] = useState<string>('#9a6b38');
   const [insetArrowSize, setInsetArrowSize] = useState<number>(3.5);
+  const [insetBorderColor, setInsetBorderColor] = useState<string>('#8b5e34');
   const [insetTrackType, setInsetTrackType] = useState<'ALL' | 'GPS' | 'DOPPLER'>('ALL');
 
   // Sync with exportedMapView
@@ -2019,6 +2020,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       setInsetArrowEnabled(saved.insetArrowEnabled ?? true);
       setInsetArrowColor(saved.insetArrowColor || '#9a6b38');
       setInsetArrowSize(saved.insetArrowSize ?? 3.5);
+      setInsetBorderColor(saved.insetBorderColor || '#8b5e34');
       setInsetTrackType(saved.insetTrackType || 'ALL');
     } else {
       hasCustomViewportRef.current = false;
@@ -2028,6 +2030,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       setInsetArrowEnabled(true);
       setInsetArrowColor('#9a6b38');
       setInsetArrowSize(3.5);
+      setInsetBorderColor('#8b5e34');
       setInsetTrackType('ALL');
       setCustomCampDistPositions({});
       setCustomCampLabelPositions({});
@@ -2118,6 +2121,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
       insetArrowEnabled,
       insetArrowColor,
       insetArrowSize,
+      insetBorderColor,
       insetTrackType,
     });
 
@@ -2144,7 +2148,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
     reportLanguage, coordFormat, distUnit, flightTrackConfig,
     insetMapPos, insetMapSize, insetMapZoom,
     insetIconScale, insetLabelScale, insetIdLabelPos, insetDateLabelPos,
-    insetArrowEnabled, insetArrowColor, insetArrowSize, insetTrackType
+    insetArrowEnabled, insetArrowColor, insetArrowSize, insetBorderColor, insetTrackType
   ]);
 
   const handleUpdateLegendItem = useCallback((id: string, updates: Partial<CustomLegendItem>) => {
@@ -8001,6 +8005,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
                         arrowEnabled={insetArrowEnabled}
                         arrowColor={insetArrowColor}
                         arrowSize={insetArrowSize}
+                        borderColor={insetBorderColor}
                         onChangePos={setInsetMapPos}
                         onChangeSize={setInsetMapSize}
                         onChangeZoom={setInsetMapZoom}
@@ -8011,6 +8016,7 @@ export const CustomMapProductionReport: React.FC<CustomMapProductionReportProps>
                         onChangeArrowEnabled={setInsetArrowEnabled}
                         onChangeArrowColor={setInsetArrowColor}
                         onChangeArrowSize={setInsetArrowSize}
+                        onChangeBorderColor={setInsetBorderColor}
                         onChangeTrackType={setInsetTrackType}
                         language={reportLanguage}
                       />
