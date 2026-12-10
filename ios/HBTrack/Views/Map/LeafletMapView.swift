@@ -1223,8 +1223,18 @@ struct LeafletMapView: UIViewRepresentable {
                     removeNavHud();
                     
                     if (!navTargetData) return;
+
+                    let targetLat = navTargetData.lat;
+                    let targetLon = navTargetData.lon;
+                    if (markerMap[navTargetData.id]) {
+                        const mll = markerMap[navTargetData.id].getLatLng();
+                        targetLat = mll.lat;
+                        targetLon = mll.lng;
+                        navTargetData.lat = targetLat;
+                        navTargetData.lon = targetLon;
+                    }
                     
-                    const coords = [[userLat, userLon], [navTargetData.lat, navTargetData.lon]];
+                    const coords = [[userLat, userLon], [targetLat, targetLon]];
                     
                     // Glow line (outer)
                     navPolylineGlow = L.polyline(coords, {
@@ -1237,14 +1247,14 @@ struct LeafletMapView: UIViewRepresentable {
                     }).addTo(map);
                     
                     // Calculate bearing and distance
-                    const dLon = (navTargetData.lon - userLon) * Math.PI / 180;
+                    const dLon = (targetLon - userLon) * Math.PI / 180;
                     const lat1r = userLat * Math.PI / 180;
-                    const lat2r = navTargetData.lat * Math.PI / 180;
+                    const lat2r = targetLat * Math.PI / 180;
                     const yB = Math.sin(dLon) * Math.cos(lat2r);
                     const xB = Math.cos(lat1r) * Math.sin(lat2r) - Math.sin(lat1r) * Math.cos(lat2r) * Math.cos(dLon);
                     const bearing = (Math.atan2(yB, xB) * 180 / Math.PI + 360) % 360;
                     
-                    const distM = map.distance([userLat, userLon], [navTargetData.lat, navTargetData.lon]);
+                    const distM = map.distance([userLat, userLon], [targetLat, targetLon]);
                     const distText = distM < 1000 ? Math.round(distM) + ' m' : (distM / 1000).toFixed(1) + ' km';
                     
                     const cardinalDirs = ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
