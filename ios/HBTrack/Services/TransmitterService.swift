@@ -14,6 +14,8 @@ class TransmitterService {
     private var cachedAlerts: [Alert]?
     private var lastCacheTime: Date?
     private let cacheTTL: TimeInterval = 300 // 5 minutes
+    private var historyCache: [String: [(startMs: Double, endMs: Double, cachedAt: Date, positions: [Position])]] = [:]
+    private let historyCacheTTL: TimeInterval = 900 // 15 minutes
     
     func invalidateCache() {
         cachedTransmitters = nil
@@ -21,6 +23,7 @@ class TransmitterService {
         cachedPositions = nil
         cachedAlerts = nil
         lastCacheTime = nil
+        historyCache.removeAll()
     }
     
     func fetchAllTransmitters(forceRefresh: Bool = false) async throws -> [Transmitter] {
@@ -31,49 +34,50 @@ class TransmitterService {
         var transmitters: [Transmitter] = try await FirestoreService.shared.getDocuments(collection: "transmitters")
         var knownPids = Set(transmitters.map { $0.platform_id.trimmingCharacters(in: .whitespacesAndNewlines) })
         
-        // Also check if any PTTs (such as 244289, 244292, 242086, 242087) exist in positions or argos_positions
-        let db = FirestoreService.shared.db
-        
-        do {
-            let snap = try await db.collection("positions").order(by: "timestamp", descending: true).limit(to: 150).getDocuments()
-            for doc in snap.documents {
-                let data = doc.data()
-                let pid = String(describing: data["transmitter_id"] ?? data["platformId"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !pid.isEmpty && !knownPids.contains(pid) {
-                    knownPids.insert(pid)
-                    let tx = Transmitter(
-                        id: doc.documentID,
-                        platform_id: pid,
-                        status: "Active",
-                        derived_status: "Active",
-                        last_fix: data["timestamp"] as? String
-                    )
-                    transmitters.append(tx)
+        // Only scan recent positions/argos_positions if transmitters collection is empty (cloud pipeline promotes new PTTs directly)
+        if transmitters.isEmpty {
+            let db = FirestoreService.shared.db
+            do {
+                let snap = try await db.collection("positions").order(by: "timestamp", descending: true).limit(to: 100).getDocuments()
+                for doc in snap.documents {
+                    let data = doc.data()
+                    let pid = String(describing: data["transmitter_id"] ?? data["platformId"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !pid.isEmpty && !knownPids.contains(pid) {
+                        knownPids.insert(pid)
+                        let tx = Transmitter(
+                            id: doc.documentID,
+                            platform_id: pid,
+                            status: "Active",
+                            derived_status: "Active",
+                            last_fix: data["timestamp"] as? String
+                        )
+                        transmitters.append(tx)
+                    }
                 }
+            } catch {
+                print("Warning: positions discovery: \(error)")
             }
-        } catch {
-            print("Warning: positions discovery: \(error)")
-        }
-        
-        do {
-            let snap = try await db.collection("argos_positions").order(by: "timestamp", descending: true).limit(to: 150).getDocuments()
-            for doc in snap.documents {
-                let data = doc.data()
-                let pid = String(describing: data["platformId"] ?? data["transmitter_id"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !pid.isEmpty && !knownPids.contains(pid) {
-                    knownPids.insert(pid)
-                    let tx = Transmitter(
-                        id: doc.documentID,
-                        platform_id: pid,
-                        status: "Active",
-                        derived_status: "Active",
-                        last_fix: data["timestamp"] as? String
-                    )
-                    transmitters.append(tx)
+            
+            do {
+                let snap = try await db.collection("argos_positions").order(by: "timestamp", descending: true).limit(to: 100).getDocuments()
+                for doc in snap.documents {
+                    let data = doc.data()
+                    let pid = String(describing: data["platformId"] ?? data["transmitter_id"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !pid.isEmpty && !knownPids.contains(pid) {
+                        knownPids.insert(pid)
+                        let tx = Transmitter(
+                            id: doc.documentID,
+                            platform_id: pid,
+                            status: "Active",
+                            derived_status: "Active",
+                            last_fix: data["timestamp"] as? String
+                        )
+                        transmitters.append(tx)
+                    }
                 }
+            } catch {
+                print("Warning: argos_positions discovery: \(error)")
             }
-        } catch {
-            print("Warning: argos_positions discovery: \(error)")
         }
         
         self.cachedTransmitters = transmitters
@@ -126,36 +130,38 @@ class TransmitterService {
             }
         }
         
-        // 1. Fetch recent `positions` (single batch query, fast & stable, no thread exhaustion)
-        do {
-            let snap = try await db.collection("positions")
-                .order(by: "timestamp", descending: true)
-                .limit(to: 500)
-                .getDocuments()
-            
-            for doc in snap.documents {
-                if let pos = try? doc.data(as: Position.self, decoder: decoder) {
-                    ingestPosition(pos)
+        // Only query recent positions/argos_positions if any transmitter lacks directCoordinate on its summary doc
+        let needsPositionLookup = transmitters.contains { $0.directCoordinate == nil }
+        if needsPositionLookup {
+            do {
+                let snap = try await db.collection("positions")
+                    .order(by: "timestamp", descending: true)
+                    .limit(to: 150)
+                    .getDocuments()
+                
+                for doc in snap.documents {
+                    if let pos = try? doc.data(as: Position.self, decoder: decoder) {
+                        ingestPosition(pos)
+                    }
                 }
+            } catch {
+                print("Warning: Could not fetch from positions collection: \(error)")
             }
-        } catch {
-            print("Warning: Could not fetch from positions collection: \(error)")
-        }
-        
-        // 2. Fetch recent `argos_positions` (single batch query)
-        do {
-            let snap = try await db.collection("argos_positions")
-                .order(by: "timestamp", descending: true)
-                .limit(to: 500)
-                .getDocuments()
             
-            for doc in snap.documents {
-                if let pos = try? doc.data(as: Position.self, decoder: decoder) {
-                    ingestPosition(pos)
+            do {
+                let snap = try await db.collection("argos_positions")
+                    .order(by: "timestamp", descending: true)
+                    .limit(to: 150)
+                    .getDocuments()
+                
+                for doc in snap.documents {
+                    if let pos = try? doc.data(as: Position.self, decoder: decoder) {
+                        ingestPosition(pos)
+                    }
                 }
+            } catch {
+                print("Warning: Could not fetch from argos_positions collection: \(error)")
             }
-        } catch {
-            print("Warning: Could not fetch from argos_positions collection: \(error)")
         }
         
         // 3. Match transmitters and fallback to direct coordinates when not in recent batches
@@ -225,6 +231,11 @@ class TransmitterService {
         let db = FirestoreService.shared.db
         let startMs = startDate.timeIntervalSince1970 * 1000.0
         let endMs = endDate.timeIntervalSince1970 * 1000.0
+        let isoFormatter = ISO8601DateFormatter()
+        isoFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let startBufferIso = isoFormatter.string(from: startDate.addingTimeInterval(-86400))
+        let endBufferIso = isoFormatter.string(from: endDate.addingTimeInterval(86400))
+        let endGraceMs = 300_000.0 // 5 minutes
         var results: [String: [Position]] = [:]
         
         func parseCoord(_ val: Any?) -> Double? {
@@ -237,7 +248,16 @@ class TransmitterService {
         for pttId in transmitterIds {
             let pidStr = pttId.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !pidStr.isEmpty else { continue }
-            let idNum = Int(pidStr)
+
+            // Check in-memory range-covering cache first (0 Firestore reads on cache hit)
+            let now = Date()
+            let validEntries = (historyCache[pidStr] ?? []).filter { now.timeIntervalSince($0.cachedAt) < historyCacheTTL }
+            historyCache[pidStr] = validEntries.isEmpty ? nil : validEntries
+            if let covered = validEntries.first(where: { $0.startMs <= startMs && $0.endMs + endGraceMs >= endMs }) {
+                results[pidStr] = covered.positions.filter { $0.timestampMs >= startMs && $0.timestampMs <= endMs }
+                continue
+            }
+
             var seenKeys = Set<String>()
             var pttDocs: [Position] = []
             
@@ -247,7 +267,7 @@ class TransmitterService {
                 let knownGpsDate = !rawDataStr.isEmpty ? ArgosAPIService.knownRawLocationDates[rawDataStr] : nil
                 
                 let rawLocType = (d["locationType"] as? String)?.uppercased() ?? ""
-                let rawLc = (d["lc"] as? String)?.uppercased() ?? ""
+                let rawLc = (d["lc"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                 let isGps = rawLocType.contains("GPS") || (rawLocType.isEmpty && (rawLc.isEmpty || rawLc == "GPS"))
                 
                 // Prioritize actual GPS Location Date over satellite message reception date
@@ -289,7 +309,6 @@ class TransmitterService {
                 if seenKeys.contains(dedupeKey) { return }
                 seenKeys.insert(dedupeKey)
                 
-                let rawLc = (d["lc"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                 let rawType = (d["locationType"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                 let sat = ((d["satellite"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
                 
@@ -324,41 +343,43 @@ class TransmitterService {
                 pttDocs.append(pos)
             }
             
-            // Helper to execute targeted query
-            func fetchAndProcess(_ query: Query) async {
+            // Helper to execute bounded date-range query (falls back to capped field query if composite index is absent)
+            func fetchAndProcess(_ col: String, field: String, val: Any) async {
                 do {
-                    let snap = try await query.getDocuments()
+                    let snap = try await db.collection(col)
+                        .whereField(field, isEqualTo: val)
+                        .whereField("timestamp", isGreaterThanOrEqualTo: startBufferIso)
+                        .whereField("timestamp", isLessThanOrEqualTo: endBufferIso)
+                        .order(by: "timestamp", descending: false)
+                        .getDocuments()
                     for doc in snap.documents {
                         processDoc(doc.data(), doc.documentID)
                     }
                 } catch {
-                    // Ignore query error, match web app
+                    if let fallbackSnap = try? await db.collection(col)
+                        .whereField(field, isEqualTo: val)
+                        .limit(to: 5000)
+                        .getDocuments() {
+                        for doc in fallbackSnap.documents {
+                            processDoc(doc.data(), doc.documentID)
+                        }
+                    }
                 }
             }
             
-            // ── Query argos_positions (string & number, platformId & platform_id) ──
-            await fetchAndProcess(db.collection("argos_positions").whereField("platformId", isEqualTo: pidStr))
-            await fetchAndProcess(db.collection("argos_positions").whereField("platform_id", isEqualTo: pidStr))
-            if let num = idNum {
-                await fetchAndProcess(db.collection("argos_positions").whereField("platformId", isEqualTo: num))
-                await fetchAndProcess(db.collection("argos_positions").whereField("platform_id", isEqualTo: num))
+            // Query authoritative argos_positions first; only query legacy positions if empty (cuts reads by ~50-85%)
+            await fetchAndProcess("argos_positions", field: "platformId", val: pidStr)
+            if pttDocs.isEmpty {
+                await fetchAndProcess("positions", field: "transmitter_id", val: pidStr)
             }
-            
-            // ── Query positions (string & number & trans- prefix, transmitter_id & platformId & platform_id) ──
-            await fetchAndProcess(db.collection("positions").whereField("transmitter_id", isEqualTo: pidStr))
-            if let num = idNum {
-                await fetchAndProcess(db.collection("positions").whereField("transmitter_id", isEqualTo: num))
-            }
-            await fetchAndProcess(db.collection("positions").whereField("platformId", isEqualTo: pidStr))
-            await fetchAndProcess(db.collection("positions").whereField("platform_id", isEqualTo: pidStr))
-            if let num = idNum {
-                await fetchAndProcess(db.collection("positions").whereField("platformId", isEqualTo: num))
-                await fetchAndProcess(db.collection("positions").whereField("platform_id", isEqualTo: num))
-            }
-            await fetchAndProcess(db.collection("positions").whereField("transmitter_id", isEqualTo: "trans-\(pidStr)"))
             
             // Sort chronologically using pre-parsed timestampMs (nanosecond speed)
             pttDocs.sort { $0.timestampMs < $1.timestampMs }
+            if historyCache.count >= 40 && historyCache[pidStr] == nil {
+                historyCache.removeAll()
+            }
+            var nextCache = validEntries.suffix(3) + [(startMs: startMs, endMs: endMs, cachedAt: Date(), positions: pttDocs)]
+            historyCache[pidStr] = Array(nextCache)
             results[pidStr] = pttDocs
         }
         
