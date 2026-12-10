@@ -777,6 +777,7 @@ struct LeafletMapView: UIViewRepresentable {
                             markerMap[idStr].setPopupContent(popupContent);
                             markerMap[idStr].off('popupopen');
                             markerMap[idStr].off('popupclose');
+                            markerMap[idStr].off('click');
                             markerMap[idStr].on('popupopen', () => {
                                 markerMap[idStr].closeTooltip();
                                 fetchAirTemp2m(lat, lon, m.rawTimestamp, tempUid, idStr);
@@ -784,6 +785,18 @@ struct LeafletMapView: UIViewRepresentable {
                             markerMap[idStr].on('popupclose', () => {
                                 markerMap[idStr].openTooltip();
                             });
+                            markerMap[idStr].on('click', () => {
+                                if (userLocationMarker) {
+                                    const ll = markerMap[idStr].getLatLng();
+                                    setNavTarget(idStr, ll.lat, ll.lng);
+                                }
+                                if (window.webkit && window.webkit.messageHandlers.onMarkerClick) {
+                                    window.webkit.messageHandlers.onMarkerClick.postMessage(idStr);
+                                }
+                            });
+                            if (navTargetData && navTargetData.id === idStr) {
+                                setNavTarget(idStr, lat, lon);
+                            }
                             if (markerMap[idStr].isPopupOpen && markerMap[idStr].isPopupOpen()) {
                                 fetchAirTemp2m(lat, lon, m.rawTimestamp, tempUid, idStr);
                             }
@@ -816,9 +829,10 @@ struct LeafletMapView: UIViewRepresentable {
                             });
 
                             marker.on('click', () => {
-                                // When GPS is active, set this marker as navigation target
+                                // When GPS is active, set this marker as navigation target using its current coordinates
                                 if (userLocationMarker) {
-                                    setNavTarget(idStr, lat, lon);
+                                    const ll = marker.getLatLng();
+                                    setNavTarget(idStr, ll.lat, ll.lng);
                                 }
                                 if (window.webkit && window.webkit.messageHandlers.onMarkerClick) {
                                     window.webkit.messageHandlers.onMarkerClick.postMessage(idStr);

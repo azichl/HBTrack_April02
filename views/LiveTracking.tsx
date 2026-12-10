@@ -708,7 +708,11 @@ const TransmitterMarkerInner: React.FC<TransmitterMarkerProps> = ({
                         setActiveTabMode('single');
                     }
                     if (setNavTarget) {
-                        setNavTarget({id: pos.transmitter_id, lat: pos.lat, lon: pos.lon});
+                        setNavTarget({
+                            id: currentPos.transmitter_id,
+                            lat: Number(displayPos.lat),
+                            lon: Number(displayPos.lon)
+                        });
                     }
                 },
                 popupclose: () => {
@@ -783,6 +787,9 @@ const TransmitterMarkerInner: React.FC<TransmitterMarkerProps> = ({
                                             onClick={() => {
                                                 setSelectedSinglePos(itemPos);
                                                 setActiveTabMode('single');
+                                                if (setNavTarget) {
+                                                    setNavTarget({ id: itemPos.transmitter_id, lat: itemPos.lat, lon: itemPos.lon });
+                                                }
                                             }}
                                             className={`p-2 rounded-lg border transition-all flex items-center justify-between cursor-pointer ${isItemSel ? 'border-brand-500 bg-brand-50/50 dark:bg-brand-900/20' : 'border-gray-100 dark:border-slate-700 hover:bg-gray-50 dark:hover:bg-slate-800'}`}
                                         >
